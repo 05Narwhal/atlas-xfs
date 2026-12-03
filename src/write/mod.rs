@@ -40,6 +40,8 @@ mod tests_log;
 mod tests_mount;
 #[cfg(test)]
 mod tests_names;
+#[cfg(test)]
+mod tests_outside;
 pub(crate) mod walk;
 
 fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {

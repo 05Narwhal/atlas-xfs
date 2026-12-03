@@ -130,8 +130,11 @@ fn local_size(name: usize, value: usize) -> usize {
         .next_multiple_of(4)
 }
 
+/// The room an entry whose value is in blocks of its own takes: more than
+/// its fields (as measured on kernel-made leaves: 12 bytes for a name of 1
+/// byte, 16 from 2 to 5, 20 from 6).
 fn remote_size(name: usize) -> usize {
-    name.saturating_add(9).next_multiple_of(4)
+    name.saturating_add(11).next_multiple_of(4)
 }
 
 fn parse_short(b: &[u8]) -> Result<Vec<Attr>> {
@@ -595,3 +598,14 @@ fn set(b: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
 // `ROOT` and `SECURE` name the trusted and security namespaces the operations
 // map xattr names to.
 const _: u8 = ROOT | SECURE;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn entry_sizes_are_the_kernels() {
+        let remote: Vec<usize> = (1..=8).map(super::remote_size).collect();
+        assert_eq!(remote, [12, 16, 16, 16, 16, 20, 20, 20]);
+        // A parent pointer of a name of one byte.
+        assert_eq!(super::local_size(1, 12), 16);
+    }
+}

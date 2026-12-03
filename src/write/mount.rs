@@ -493,6 +493,13 @@ impl XfsWrite {
         held(&self.state).space.log.position()
     }
 
+    /// The names that lead to `id`.
+    #[cfg(test)]
+    pub(super) fn link_count(&self, id: NodeId) -> u32 {
+        let _state = held(&self.state);
+        self.reader.link_count(id).expect("a node")
+    }
+
     /// Changes the inode of `id` alone.
     fn touch(
         &self,

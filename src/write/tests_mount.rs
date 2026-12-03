@@ -36,11 +36,11 @@ fn open(target: Arc<dyn BlockTarget>) -> XfsWrite {
     mount_writable(target, WriteOptions::default()).expect("mount writable")
 }
 
-fn go(_: u64) -> ControlFlow<()> {
+pub(super) fn go(_: u64) -> ControlFlow<()> {
     ControlFlow::Continue(())
 }
 
-fn create(fs: &XfsWrite, parent: NodeId, name: &str, data: Data) -> Result<NodeId> {
+pub(super) fn create(fs: &XfsWrite, parent: NodeId, name: &str, data: Data) -> Result<NodeId> {
     fs.create_file(
         parent,
         name,
@@ -51,18 +51,18 @@ fn create(fs: &XfsWrite, parent: NodeId, name: &str, data: Data) -> Result<NodeI
     )
 }
 
-fn read(fs: &dyn FileSystem, node: NodeId) -> Vec<u8> {
+pub(super) fn read(fs: &dyn FileSystem, node: NodeId) -> Vec<u8> {
     let s = fs.open(node, Stream::Data).unwrap();
     let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
     s.read_at(0, &mut b).unwrap();
     b
 }
 
-fn at(fs: &dyn FileSystem, path: &str) -> NodeId {
+pub(super) fn at(fs: &dyn FileSystem, path: &str) -> NodeId {
     ops::find(fs, path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-fn listing(fs: &dyn FileSystem, dir: NodeId) -> Vec<(String, NodeId, NodeKind)> {
+pub(super) fn listing(fs: &dyn FileSystem, dir: NodeId) -> Vec<(String, NodeId, NodeKind)> {
     let mut stream = fs.read_dir(dir).unwrap();
     let mut batch = DirBatch::default();
     let mut out = Vec::new();
@@ -77,7 +77,7 @@ fn listing(fs: &dyn FileSystem, dir: NodeId) -> Vec<(String, NodeId, NodeKind)> 
     }
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
+pub(super) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)
     })
