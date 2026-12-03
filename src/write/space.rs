@@ -11,7 +11,7 @@ use std::sync::Arc;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::io::block::BlockTarget;
 
-use super::ag::{Ag, agf};
+use super::ag::{Ag, agf, agi};
 use super::alloc::Want;
 use super::buf::{Buffers, Kind};
 use super::busy::Busy;
@@ -230,7 +230,22 @@ impl Space {
     /// (every version 5 volume) this happens when the volume is closed.
     pub fn sync_super(&mut self) -> Result<()> {
         let total = self.free_blocks()?;
-        put64(self.super_sector()?, sb_at::FDBLOCKS, total)
+        let (inodes, free) = self.inode_counts()?;
+        let sector = self.super_sector()?;
+        put64(sector, sb_at::FDBLOCKS, total)?;
+        put64(sector, sb_at::ICOUNT, inodes)?;
+        put64(sector, sb_at::IFREE, free)
+    }
+
+    /// Inodes there are and inodes free, summed over the AGs.
+    pub fn inode_counts(&mut self) -> Result<(u64, u64)> {
+        let (mut all, mut free) = (0u64, 0u64);
+        for agno in 0..self.geo.ag_count {
+            let mut ag = self.ag(agno)?;
+            all = all.saturating_add(u64::from(ag.agi_u32(agi::COUNT)?));
+            free = free.saturating_add(u64::from(ag.agi_u32(agi::FREECOUNT)?));
+        }
+        Ok((all, free))
     }
 
     /// Writes the changes in place. Not atomic: for tests and until the log

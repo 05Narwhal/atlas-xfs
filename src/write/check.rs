@@ -6,8 +6,9 @@
 
 use atlas_fs_core::error::Result;
 
-use super::ag::agf;
+use super::ag::{Ag, agf, agi};
 use super::geo::sb_at;
+use super::ialloc::{Finobt, Inobt};
 use super::shapes::{Bno, Cnt, Free, Map, OWN_AG, OWN_FS, OWN_REFC, REFC_COW, Refc, Rmap, Shared};
 use super::space::Space;
 use crate::bytes::be64;
@@ -76,6 +77,49 @@ fn implied_shares(maps: &[Map]) -> Vec<Shared> {
     out
 }
 
+/// The inode trees against each other, the AGI and the reverse mappings.
+fn check_inode_trees(ag: &mut Ag<'_>, report: &mut Report) -> Result<()> {
+    let agno = ag.agno;
+    let (chunks, nodes) = ag.audit::<Inobt>()?;
+    report.checked = report.checked.saturating_add(chunks.len() as u64);
+    let count: u64 = chunks.iter().map(|c| u64::from(c.count)).sum();
+    let free: u64 = chunks.iter().map(|c| u64::from(c.free_count)).sum();
+    for (what, field, want) in [
+        ("agi_count", agi::COUNT, count),
+        ("agi_freecount", agi::FREECOUNT, free),
+    ] {
+        let got = u64::from(ag.agi_u32(field)?);
+        if got != want {
+            report.add(agno, format!("{what} {got}, counted {want}"));
+        }
+    }
+    let mut free_nodes = 0;
+    if ag.geo.finobt {
+        let (listed, nodes) = ag.audit::<Finobt>()?;
+        free_nodes = nodes.len();
+        let with_room: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.free_count > 0)
+            .copied()
+            .collect();
+        if listed != with_room {
+            report.add(agno, "the free inode tree disagrees with the inode tree");
+        }
+    }
+    if ag.geo.inobtcnt {
+        for (what, field, want) in [
+            ("agi_iblocks", agi::IBLOCKS, nodes.len()),
+            ("agi_fblocks", agi::FBLOCKS, free_nodes),
+        ] {
+            let got = ag.agi_u32(field)? as usize;
+            if got != want {
+                report.add(agno, format!("{what} {got}, counted {want}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Space {
     /// Checks the space structures of every AG. With `counters`, also the
     /// superblock's free block count, which is only right on a closed volume.
@@ -103,6 +147,7 @@ impl Space {
         let (len, has_rmap, has_refc, header) =
             (ag.len, ag.geo.rmap, ag.geo.reflink, ag.geo.header_blocks);
         ag.agi_sector()?;
+        check_inode_trees(&mut ag, report)?;
         let (free, bno_blocks) = ag.audit::<Bno>()?;
         let (by_size, cnt_blocks) = ag.audit::<Cnt>()?;
         for w in free.windows(2) {

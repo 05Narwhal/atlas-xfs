@@ -29,12 +29,15 @@ pub(crate) mod geo;
 pub(crate) mod hash;
 pub(crate) mod ialloc;
 pub(crate) mod inode;
+pub(crate) mod names;
 pub(crate) mod refcount;
 pub(crate) mod rmap;
 pub(crate) mod shapes;
 pub(crate) mod space;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_names;
 
 fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
     at.checked_add(bytes.len())

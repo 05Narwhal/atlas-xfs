@@ -128,6 +128,11 @@ impl Buffers {
         }
     }
 
+    /// What the changes will be written to; file data goes there directly.
+    pub fn target(&self) -> &Arc<dyn BlockTarget> {
+        &self.target
+    }
+
     /// The buffer at `offset`, read and checked on first use.
     pub fn read(&mut self, offset: u64, len: usize, kind: Kind) -> Result<&[u8]> {
         self.load(offset, len, kind).map(|b| b.data.as_slice())

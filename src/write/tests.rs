@@ -31,7 +31,7 @@ const WRITABLE: [&str; 7] = [
     "w_short",
 ];
 
-fn fixture(name: &str) -> Arc<Sparse> {
+pub(super) fn fixture(name: &str) -> Arc<Sparse> {
     static CACHE: [OnceLock<Arc<Sparse>>; 7] = [const { OnceLock::new() }; 7];
     let index = WRITABLE.iter().position(|n| *n == name).expect("a fixture");
     CACHE[index]
@@ -48,13 +48,13 @@ fn fixture(name: &str) -> Arc<Sparse> {
 }
 
 /// A fixture that takes writes: changed 512 byte pieces over the image.
-struct Overlay {
+pub(super) struct Overlay {
     base: Arc<Sparse>,
     pieces: Mutex<BTreeMap<u64, [u8; 512]>>,
 }
 
 impl Overlay {
-    fn new(base: Arc<Sparse>) -> Arc<Self> {
+    pub(super) fn new(base: Arc<Sparse>) -> Arc<Self> {
         Arc::new(Self {
             base,
             pieces: Mutex::new(BTreeMap::new()),
