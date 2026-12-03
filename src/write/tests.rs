@@ -54,6 +54,14 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
+    /// The same volume with its changes, to damage apart from this one.
+    pub(super) fn copy(&self) -> Arc<Self> {
+        Arc::new(Self {
+            base: self.base.clone(),
+            pieces: Mutex::new(self.pieces.lock().unwrap().clone()),
+        })
+    }
+
     pub(super) fn new(base: Arc<Sparse>) -> Arc<Self> {
         Arc::new(Self {
             base,

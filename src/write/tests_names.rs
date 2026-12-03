@@ -17,7 +17,9 @@ use atlas_fs_core::io::file::FileTarget;
 
 use super::attr::ROOT;
 use super::bmap::{Ext, MAX_LEN, Which};
+use super::buf::{Kind, seal};
 use super::dir::Form;
+use super::dirdata::DirEntry;
 use super::ialloc::Inobt;
 use super::inode::{Fork, S_IFDIR, S_IFLNK, S_IFREG, Time};
 use super::shapes::OFF_UNWRITTEN;
@@ -682,6 +684,171 @@ fn parent_pointers_past_one_leaf_are_refused() {
     assert!(at > 90, "refused after only {at} links: {error}");
     m.space.discard();
     m.commit().unwrap();
+}
+
+/// Every kind of block the names code reads, damaged a few bytes at a time
+/// with its checksum put right, must end in an error or an answer.
+#[test]
+fn damaged_folders_attributes_and_inodes_fail_without_panicking() {
+    let disk = Overlay::new(fixture("w_default"));
+    let mut m = Maker::new(disk.clone()).unwrap();
+    for (name, count) in [("sf", 3), ("block", 30), ("leaf", 200), ("node", 700)] {
+        m.dir(&format!("/{name}")).unwrap();
+        for i in 0..count {
+            m.make(&format!("/{name}/an_entry_number_{i}"), S_IFREG)
+                .unwrap();
+        }
+    }
+    m.file("/tagged", 1, 10).unwrap();
+    for i in 0..20 {
+        m.attr("/tagged", &format!("user.k{i}"), Some(&bytes(i, 90)))
+            .unwrap();
+    }
+    m.attr("/tagged", "user.big", Some(&bytes(5, 9000)))
+        .unwrap();
+    m.symlink("/far", &"far/".repeat(200)).unwrap();
+    m.make("/scattered", S_IFREG).unwrap();
+    m.write("/scattered", &bytes(2, 300 * 4096), 1, 1).unwrap();
+    m.commit().unwrap();
+
+    // The blocks to damage: those of each inode and of its forks.
+    let mut blocks: Vec<(u64, usize, Kind, u64)> = Vec::new();
+    let paths = [
+        "",
+        "/sf",
+        "/block",
+        "/leaf",
+        "/node",
+        "/tagged",
+        "/far",
+        "/scattered",
+    ];
+    for path in paths {
+        let ino = m.ino(path);
+        let inode = m.space.read_inode(ino).unwrap();
+        let geo = m.space.geo.clone();
+        let (agno, agino) = geo.split_ino(ino).unwrap();
+        let at = geo.offset(agno, agino >> geo.inop_log).unwrap();
+        let size = geo.block_size as usize;
+        blocks.push((at, size, Kind::Inodes(512), ino));
+        let forks = [
+            (Some(&inode.data), inode.is_dir()),
+            (inode.attr.as_ref(), false),
+        ];
+        for (fork, dir) in forks {
+            let Some(map) = fork.and_then(Fork::mapping) else {
+                continue;
+            };
+            let mut found = Vec::new();
+            for &fsb in &map.tree {
+                found.push((fsb, Kind::Bmbt));
+            }
+            if path != "/scattered" {
+                for e in &map.extents {
+                    for i in 0..u64::from(e.len) {
+                        // Folder data and free index blocks check their sum
+                        // early; leaf space and attribute blocks later.
+                        let leaf_space = ((1 << 23)..(1 << 24)).contains(&(e.off + i));
+                        let kind = if dir && !leaf_space {
+                            Kind::Dir
+                        } else {
+                            Kind::Da
+                        };
+                        found.push((e.start + i, kind));
+                    }
+                }
+            }
+            for (fsb, kind) in found {
+                let (agno, agbno) = geo.split(fsb).unwrap();
+                blocks.push((geo.offset(agno, agbno).unwrap(), size, kind, ino));
+            }
+        }
+    }
+    let mut x = 12345u64;
+    let mut next = move |below: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % below.max(1) as u64) as usize
+    };
+    let mut refused = 0;
+    for round in 0..1500 {
+        let (at, len, kind, ino) = blocks[round % blocks.len()];
+        let copy = disk.copy();
+        let mut block = vec![0u8; len];
+        copy.read_at(at, &mut block).unwrap();
+        // Headers and the first entries are where the counts and offsets are.
+        let span = if round % 2 == 0 { 128 } else { len };
+        for _ in 0..1 + next(4) {
+            let spot = match kind {
+                Kind::Inodes(size) => {
+                    let size = usize::from(size);
+                    let agino = m.space.geo.split_ino(ino).unwrap().1 as usize;
+                    (agino % (len / size)) * size + next(size)
+                }
+                _ => next(span),
+            };
+            match next(3) {
+                0 => block[spot] ^= 1 << next(8),
+                1 => block[spot] = 0xFF,
+                _ => block[spot] = next(256) as u8,
+            }
+        }
+        seal(kind, &mut block).unwrap();
+        copy.write_at(at, &block).unwrap();
+        let mut space = Space::open(copy).unwrap();
+        let Ok(mut inode) = space.read_inode(ino) else {
+            refused += 1;
+            continue;
+        };
+        let mut bad = false;
+        if inode.is_dir() {
+            bad |= space.dir_entries(&inode).is_err();
+            bad |= space.dir_lookup(&inode, b"an_entry_number_7").is_err();
+            let entry = DirEntry {
+                name: b"one more entry".to_vec(),
+                ino,
+                ftype: 1,
+            };
+            let mut grown = inode.clone();
+            bad |= space.dir_add(&mut grown, &entry).is_err();
+            space.discard();
+            let mut shrunk = inode.clone();
+            bad |= space.dir_remove(&mut shrunk, b"an_entry_number_7").is_err();
+            space.discard();
+        } else if inode.mode & 0o170_000 == S_IFLNK {
+            bad |= space.link_target(&inode).is_err();
+        }
+        if let Ok(list) = space.attr_list(&inode) {
+            for a in &list {
+                bad |= space.attr_value(&inode, a).is_err();
+            }
+        } else {
+            bad = true;
+        }
+        bad |= space
+            .attr_set(&mut inode, 0, b"new", &bytes(7, 5000))
+            .is_err();
+        bad |= space.write_inode(&mut inode).is_err();
+        space.discard();
+        let (parent, name) = (m.root, path_of(&m, ino));
+        if !name.is_empty() {
+            bad |= space.remove_name(parent, name.as_bytes(), NOW).is_err();
+            space.discard();
+        }
+        refused += usize::from(bad);
+    }
+    assert!(refused > 100, "only {refused} damaged blocks were noticed");
+}
+
+/// The name of a direct child of `/x2` with inode `ino`.
+fn path_of(m: &Maker, ino: u64) -> String {
+    m.model
+        .paths
+        .iter()
+        .find(|(p, n)| n.ino == ino && p.matches('/').count() == 1)
+        .map(|(p, _)| p[1..].to_owned())
+        .unwrap_or_default()
 }
 
 /// Builds the tree on the image file `XFS_NAMES_IMAGE` and writes what it
