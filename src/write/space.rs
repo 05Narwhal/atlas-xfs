@@ -15,6 +15,7 @@ use super::ag::{Ag, agf, agi};
 use super::alloc::Want;
 use super::buf::{Buffers, Kind};
 use super::busy::Busy;
+use super::log::{Log, State};
 use super::geo::{Geo, sb_at};
 use super::put64;
 use super::shapes::{Map, REFC_COW};
@@ -50,6 +51,7 @@ pub(crate) struct Space {
     pub geo: Geo,
     pub bufs: Buffers,
     pub busy: Busy,
+    pub log: Log,
 }
 
 impl Space {
@@ -64,11 +66,50 @@ impl Space {
         if size > target.len() {
             return Err(invalid("sb_dblocks", geo.data_blocks));
         }
+        let log = Log::new(Arc::clone(&target), &geo);
         Ok(Self {
             geo,
+            log,
             bufs: Buffers::new(target),
             busy: Busy::default(),
         })
+    }
+
+    /// Takes in the transactions a log left committed (this writer's own,
+    /// after a crash) and leaves the log clean. A log that holds anything
+    /// else is refused. Call before anything else; it writes only when the
+    /// log was not clean.
+    pub fn recover(&mut self) -> Result<bool> {
+        match self.log.inspect()? {
+            State::Clean => Ok(false),
+            State::Dirty(txs) => {
+                let target = Arc::clone(self.bufs.target());
+                for tx in txs {
+                    for region in tx {
+                        target.write_at(region.offset, &region.data)?;
+                    }
+                }
+                target.flush()?;
+                self.log.mark_clean()?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Makes every change since the last commit durable and atomic: file
+    /// data first, then the log transaction, then the blocks in place, then
+    /// the log is marked clean. An error leaves the volume as the log
+    /// says: the caller stops writing and the next open recovers.
+    pub fn commit(&mut self) -> Result<()> {
+        self.bufs.target().flush()?;
+        let items = self.bufs.log_items()?;
+        if !items.is_empty() {
+            self.log.commit(&items)?;
+            self.bufs.write_back()?;
+            self.log.mark_clean()?;
+        }
+        self.busy.clear();
+        Ok(())
     }
 
     /// AG `agno`, its headers checked.
@@ -205,6 +246,27 @@ impl Space {
             }
         }
         Ok(out)
+    }
+
+    /// [`Space::commit`] stopped after a stage, for the tests that leave a
+    /// log behind: 1 after the log transaction, 2 after the blocks are in
+    /// place, 3 complete.
+    #[cfg(test)]
+    pub fn commit_stage(&mut self, stage: u8) -> Result<()> {
+        self.bufs.target().flush()?;
+        let items = self.bufs.log_items()?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.log.commit(&items)?;
+        if stage >= 2 {
+            self.bufs.write_back()?;
+        }
+        if stage >= 3 {
+            self.log.mark_clean()?;
+        }
+        self.busy.clear();
+        Ok(())
     }
 
     /// Free blocks as the superblock counts them: free extents, the free

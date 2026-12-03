@@ -38,7 +38,10 @@ const WRITE_RO: u32 = RO_FINOBT | RO_RMAPBT | RO_REFLINK | RO_INOBTCNT;
 pub(crate) mod sb_at {
     pub const RBLOCKS: usize = 16;
     pub const UUID: usize = 32;
+    pub const LOGSTART: usize = 48;
     pub const LOGBLOCKS: usize = 96;
+    pub const LOGSECTSIZE: usize = 194;
+    pub const LOGSUNIT: usize = 196;
     pub const SECTSIZE: usize = 102;
     pub const ICOUNT: usize = 128;
     pub const IFREE: usize = 136;
@@ -84,6 +87,13 @@ pub(crate) struct Geo {
     pub bigtime: bool,
     pub nrext64: bool,
     pub parent: bool,
+    /// Where the internal log starts on the target, in bytes.
+    pub log_start: u64,
+    /// Its length in 512 byte units.
+    pub log_bb: u64,
+    /// Units a log record is padded to a multiple of (the log stripe unit
+    /// in 512 byte units; 1 without one).
+    pub log_unit: u64,
 }
 
 fn refuse(why: &'static str) -> Error {
@@ -129,7 +139,7 @@ impl Geo {
         if be16(sector, sb_at::QFLAGS)? != 0 {
             return Err(refuse("quotas are on: write it on Linux"));
         }
-        if be32(sector, sb_at::LOGBLOCKS)? == 0 || be64(sector, 48)? == 0 {
+        if be32(sector, sb_at::LOGBLOCKS)? == 0 || be64(sector, sb_at::LOGSTART)? == 0 {
             return Err(refuse("XFS volumes with an external log are not written"));
         }
         if incompat & INCOMPAT_FTYPE == 0 || be16(sector, 100)? & VERSION_ASCII_CI != 0 {
@@ -164,7 +174,21 @@ impl Geo {
             .checked_mul(4)
             .map(|v| v.div_ceil(block_size))
             .ok_or_else(|| invalid("sb_sectsize", u64::from(sect_size)))?;
-        Ok(Self {
+        let log_blocks = u64::from(be32(sector, sb_at::LOGBLOCKS)?);
+        let logsunit = be32(sector, sb_at::LOGSUNIT)?;
+        let log_unit = if logsunit > 1 {
+            if logsunit % 512 != 0 || logsunit > 256 * 1024 {
+                return Err(refuse("the XFS log stripe unit is not written"));
+            }
+            u64::from(logsunit / 512)
+        } else {
+            1
+        };
+        let log_sect = u32::from(be16(sector, sb_at::LOGSECTSIZE)?);
+        if log_sect > 512 && u64::from(log_sect / 512) > log_unit {
+            return Err(refuse("the XFS log sector size is not written"));
+        }
+        let mut geo = Self {
             block_size,
             sect_size,
             ag_blocks,
@@ -189,7 +213,25 @@ impl Geo {
             bigtime: incompat & INCOMPAT_BIGTIME != 0,
             nrext64: incompat & INCOMPAT_NREXT64 != 0,
             parent: incompat & INCOMPAT_PARENT != 0,
-        })
+            log_start: 0,
+            log_bb: 0,
+            log_unit,
+        };
+        let (log_ag, log_agbno) = geo.split(be64(sector, sb_at::LOGSTART)?)?;
+        geo.log_start = geo.offset(log_ag, log_agbno)?;
+        geo.log_bb = log_blocks
+            .checked_mul(u64::from(block_size) / 512)
+            .ok_or_else(|| invalid("sb_logblocks", log_blocks))?;
+        let log_end = geo
+            .log_start
+            .checked_add(geo.log_bb.saturating_mul(512))
+            .ok_or_else(|| invalid("sb_logblocks", log_blocks))?;
+        if geo.log_bb < geo.log_unit.saturating_mul(4).max(64)
+            || log_end > geo.data_blocks.saturating_mul(u64::from(block_size))
+        {
+            return Err(invalid("sb_logblocks", log_blocks));
+        }
+        Ok(geo)
     }
 
     /// Blocks in AG `agno`.

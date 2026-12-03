@@ -33,6 +33,24 @@ fn update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
+/// A CRC32C built from pieces, as XFS checksums a log record: the pieces in
+/// order, then [`Crc::finish`].
+pub(crate) struct Crc(u32);
+
+impl Crc {
+    pub(crate) fn new() -> Self {
+        Self(!0)
+    }
+
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        self.0 = update(self.0, bytes);
+    }
+
+    pub(crate) fn finish(&self) -> u32 {
+        !self.0
+    }
+}
+
 /// The CRC32C of `buf` with the four bytes at `crc_offset` counted as zero:
 /// how XFS checksums a block that holds its own checksum. `None` when the
 /// four bytes are not inside `buf`.

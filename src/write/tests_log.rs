@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The log: records the kernel and `xfs_logprint` accept, and the writer's own
+//! replay of what it logged.
+
+use std::sync::Arc;
+
+use atlas_fs_core::io::block::BlockTarget;
+use atlas_fs_core::io::file::FileTarget;
+
+use super::inode::{S_IFDIR, S_IFREG, Time};
+use super::space::Space;
+
+const NOW: Time = Time {
+    sec: 1_700_000_000,
+    nsec: 5,
+};
+
+/// Makes a folder with files in the image named by `XFS_LOG_IMAGE` and stops
+/// after the stage of `XFS_LOG_STAGE` (1 log written, 2 blocks in place,
+/// 3 clean). The outside checks do the rest: `xfs_logprint`, a kernel
+/// mount that replays, `xfs_repair -n`.
+#[test]
+#[ignore = "writes the image named by XFS_LOG_IMAGE"]
+fn log_an_image() {
+    let image = std::env::var("XFS_LOG_IMAGE").expect("XFS_LOG_IMAGE");
+    let stage: u8 = std::env::var("XFS_LOG_STAGE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let target: Arc<dyn BlockTarget> =
+        Arc::new(FileTarget::open(std::path::Path::new(&image)).expect("the image"));
+    let mut space = Space::open(target).unwrap();
+    space.recover().unwrap();
+    let top = space.geo.root_ino;
+    let dir = space.create_node(top, b"x3log", S_IFDIR | 0o755, NOW).unwrap();
+    for n in 0..5 {
+        let name = format!("file{n}");
+        space.create_node(dir, name.as_bytes(), S_IFREG | 0o644, NOW).unwrap();
+    }
+    space.commit_stage(stage).unwrap();
+}
+
+/// What the log of the image named by `XFS_LOG_IMAGE` looks like to the
+/// writer: nothing is written.
+#[test]
+#[ignore = "reads the image named by XFS_LOG_IMAGE"]
+#[allow(clippy::print_stdout)]
+fn inspect_an_image() {
+    let image = std::env::var("XFS_LOG_IMAGE").expect("XFS_LOG_IMAGE");
+    let target: Arc<dyn BlockTarget> =
+        Arc::new(FileTarget::open(std::path::Path::new(&image)).expect("the image"));
+    let mut space = Space::open(target).unwrap();
+    match space.log.inspect() {
+        Ok(super::log::State::Clean) => println!("clean"),
+        Ok(super::log::State::Dirty(txs)) => {
+            println!("dirty: {} transactions", txs.len());
+            for tx in &txs {
+                println!(" tx of {} regions, first at {:?}", tx.len(), tx.first().map(|r| r.offset));
+            }
+        }
+        Err(e) => println!("refused: {e}"),
+    }
+}

@@ -232,3 +232,29 @@ impl Buffers {
         self.stale.iter().copied()
     }
 }
+
+impl Buffers {
+    /// Puts the checksums of the changed buffers in place.
+    pub fn seal_dirty(&mut self) -> Result<()> {
+        for buf in self.map.values_mut().filter(|b| b.dirty) {
+            seal(buf.kind, &mut buf.data)?;
+        }
+        Ok(())
+    }
+
+    /// The log items of the changed buffers (sealed first): the pieces that
+    /// differ from what the target holds.
+    pub fn log_items(&mut self) -> Result<Vec<super::log::BufItem>> {
+        self.seal_dirty()?;
+        let mut items = Vec::new();
+        for (&offset, buf) in self.map.iter().filter(|(_, b)| b.dirty) {
+            items.extend(super::log::make_items(
+                offset / 512,
+                super::log::item_flags(buf.kind, &buf.data),
+                &buf.data,
+                buf.original.as_deref(),
+            ));
+        }
+        Ok(items)
+    }
+}
