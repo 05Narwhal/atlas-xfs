@@ -151,7 +151,7 @@ pub(crate) fn regions(b: &[u8], end: usize) -> Result<Vec<Region>> {
         } else {
             entry_size(usize::from(u8_at(b, at.saturating_add(8))?))
         };
-        if len < 8 || len % 8 != 0 || at.saturating_add(len) > end {
+        if len < 8 || !len.is_multiple_of(8) || at.saturating_add(len) > end {
             return Err(invalid("folder data region", at as u64));
         }
         out.push(Region { at, len, free });
@@ -162,7 +162,7 @@ pub(crate) fn regions(b: &[u8], end: usize) -> Result<Vec<Region>> {
 
 /// The entry that starts at `at`.
 pub(crate) fn entry_at(b: &[u8], at: usize) -> Result<DirEntry> {
-    if at < DATA_HDR || at % 8 != 0 || be16(b, at)? == FREE_TAG {
+    if at < DATA_HDR || !at.is_multiple_of(8) || be16(b, at)? == FREE_TAG {
         return Err(invalid("folder entry address", at as u64));
     }
     let len = usize::from(u8_at(b, at.saturating_add(8))?);

@@ -319,21 +319,28 @@ impl Space {
     /// still those of a free inode: write it before committing.
     pub fn alloc_inode(&mut self, near_ag: u32, near_ino: u32) -> Result<u64> {
         let count = self.geo.ag_count;
-        // A free inode anywhere before a new chunk anywhere would pack
-        // folders into the wrong AGs: try the parent's AG fully first.
-        for i in 0..count {
-            let agno = near_ag
+        let order = |i: u32| {
+            near_ag
                 .checked_add(i)
                 .and_then(|v| v.checked_rem(count))
-                .ok_or_else(|| other("no AG"))?;
+                .ok_or_else(|| other("no AG"))
+        };
+        // A free inode of any AG before a new chunk: looking for room for a
+        // chunk in a fragmented AG costs far more than the nearness is worth.
+        for i in 0..count {
+            let agno = order(i)?;
             let near = if i == 0 { near_ino } else { 0 };
             let mut ag = self.ag(agno)?;
             if let Some(agino) = ag.take_free_inode(near)? {
                 return Ok(ag.geo.ino(agno, agino));
             }
+        }
+        for i in 0..count {
+            let agno = order(i)?;
+            let mut ag = self.ag(agno)?;
             if ag.new_chunk()? {
                 let agino = ag
-                    .take_free_inode(near)?
+                    .take_free_inode(0)?
                     .ok_or_else(|| other("a new inode chunk without a free inode"))?;
                 return Ok(ag.geo.ino(agno, agino));
             }

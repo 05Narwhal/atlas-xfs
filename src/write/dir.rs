@@ -91,7 +91,10 @@ impl Shape {
     fn place(&self, address: u32) -> (u64, usize) {
         let byte = u64::from(address).saturating_mul(8);
         let len = (self.len as u64).max(1);
-        (byte / len, usize::try_from(byte % len).unwrap_or(0))
+        (
+            byte.checked_div(len).unwrap_or(0),
+            usize::try_from(byte.checked_rem(len).unwrap_or(0)).unwrap_or(0),
+        )
     }
 
     /// Data blocks one free index block covers.
@@ -171,8 +174,8 @@ impl Space {
             owner: inode.ino,
             len,
             count,
-            leaf: LEAF_BYTES / block,
-            free: FREE_BYTES / block,
+            leaf: LEAF_BYTES.checked_div(block).unwrap_or(0),
+            free: FREE_BYTES.checked_div(block).unwrap_or(0),
         })
     }
 
@@ -328,7 +331,13 @@ impl Space {
             return Err(invalid("folder free index block", index));
         }
         (0..valid)
-            .map(|i| be16(&b, FREE_HDR.saturating_add((i as usize).saturating_mul(2))))
+            .map(|i| {
+                be16(
+                    &b,
+                    FREE_HDR
+                        .saturating_add(usize::try_from(i).unwrap_or(usize::MAX).saturating_mul(2)),
+                )
+            })
             .collect()
     }
 
@@ -361,7 +370,7 @@ impl Space {
         for e in map.extents.iter().filter(|e| e.end() > s.free) {
             let mut off = e.off.max(s.free);
             while off < e.end() {
-                let index = off.saturating_sub(s.free) / count;
+                let index = off.saturating_sub(s.free).checked_div(count).unwrap_or(0);
                 if out.last() != Some(&index) {
                     out.push(index);
                 }
@@ -376,7 +385,7 @@ impl Space {
         let count = u64::from(s.count).max(1);
         let mut out = Vec::new();
         for e in map.extents.iter().filter(|e| e.off < s.leaf) {
-            let mut db = e.off / count;
+            let mut db = e.off.checked_div(count).unwrap_or(0);
             while s.data_off(db) < e.end().min(s.leaf) {
                 if out.last() != Some(&db) {
                     out.push(db);
@@ -608,7 +617,7 @@ impl Space {
     }
 
     /// Puts `e` into data block `db`, which its noted best says has room.
-    fn into_data(
+    fn write_into(
         &mut self,
         s: &Shape,
         map: &Mapping,
@@ -649,7 +658,7 @@ impl Space {
         }
         let number = db as u64;
         let (at, best) = if room.is_some() {
-            self.into_data(s, map, number, e)?
+            self.write_into(s, map, number, e)?
         } else {
             self.new_data(s, map, number, e)?
         };
@@ -708,7 +717,7 @@ impl Space {
         }
         let (db, at, best) = match room {
             Some(db) => {
-                let (at, best) = self.into_data(s, map, db, e)?;
+                let (at, best) = self.write_into(s, map, db, e)?;
                 (db, at, best)
             }
             None => {
@@ -720,8 +729,9 @@ impl Space {
                 (db, at, best)
             }
         };
-        let index = db / per;
-        let slot = usize::try_from(db % per).map_err(|_| other("a folder block out of range"))?;
+        let index = db.checked_div(per).unwrap_or(0);
+        let slot = usize::try_from(db.checked_rem(per).unwrap_or(0))
+            .map_err(|_| other("a folder block out of range"))?;
         let mut bests = if map.block(s.free_off(index)).is_some() {
             self.free_block(s, map, index)?
         } else {
@@ -810,8 +820,9 @@ impl Space {
             return Ok(entry);
         }
         let per = s.per_free().max(1);
-        let index = db / per;
-        let slot = usize::try_from(db % per).map_err(|_| other("a folder block out of range"))?;
+        let index = db.checked_div(per).unwrap_or(0);
+        let slot = usize::try_from(db.checked_rem(per).unwrap_or(0))
+            .map_err(|_| other("a folder block out of range"))?;
         let mut bests = self.free_block(&s, map, index)?;
         *bests
             .get_mut(slot)

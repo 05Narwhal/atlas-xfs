@@ -402,7 +402,7 @@ impl Space {
             self.make_room_in_inode(inode)?;
         }
         let size = self.geo.block_size as usize;
-        let local_max = size / 2 + size / 4;
+        let local_max = (size / 2).saturating_add(size / 4);
         let used = list.iter().fold(LEAF_HDR, |n, a| {
             let name = a.name.len();
             let entry = match &a.value {

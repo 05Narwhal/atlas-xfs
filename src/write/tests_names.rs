@@ -436,7 +436,11 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
     m.attr("/tagged", "user.colour", Some(b"blue"))?;
     m.attr("/tagged", "trusted.owner", Some(b"x"))?;
     m.file("/many", 21, 100)?;
-    for i in 0..25 {
+    // Attribute blocks are file system blocks: a small one holds few.
+    let small = m.space.geo.block_size < 4096;
+    let keys: u64 = if small { 6 } else { 25 };
+    let links = if small { 14 } else { 100 };
+    for i in 0..keys {
         m.attr("/many", &format!("user.key{i}"), Some(&bytes(100 + i, 90)))?;
     }
     m.file("/remote", 22, 100)?;
@@ -449,7 +453,7 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
     // Replaced, shrunk back into the inode, and emptied.
     m.attr("/tagged", "user.colour", Some(&bytes(34, 600)))?;
     m.attr("/tagged", "user.colour", Some(b"red"))?;
-    for i in 0..25 {
+    for i in 0..keys {
         if i % 3 != 0 {
             m.attr("/many", &format!("user.key{i}"), None)?;
         }
@@ -461,7 +465,7 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
     m.link("/file1", "/file1-again")?;
     m.link("/file1", "/sf/file1")?;
     m.dir("/links")?;
-    for i in 0..100 {
+    for i in 0..links {
         m.link("/file2", &format!("/links/to_two_{i}"))?;
     }
     m.commit()?;
@@ -481,7 +485,7 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
         m.remove(&format!("/block/an_entry_number_{i}"))?;
     }
     m.remove("/block")?;
-    for i in 0..100 {
+    for i in 0..links {
         if i % 10 != 0 {
             m.remove(&format!("/links/to_two_{i}"))?;
         }
@@ -684,6 +688,7 @@ fn parent_pointers_past_one_leaf_are_refused() {
 /// should hold to `XFS_NAMES_MANIFEST`.
 #[test]
 #[ignore = "writes the image named by XFS_NAMES_IMAGE"]
+#[allow(clippy::print_stdout)]
 fn names_image() {
     let image = std::env::var("XFS_NAMES_IMAGE").expect("XFS_NAMES_IMAGE");
     let manifest = std::env::var("XFS_NAMES_MANIFEST").expect("XFS_NAMES_MANIFEST");
@@ -695,7 +700,8 @@ fn names_image() {
     let mut m = Maker::new(target.clone()).unwrap();
     let started = std::time::Instant::now();
     if std::env::var_os("XFS_NAMES_FRAGMENT").is_some() {
-        println!("hog keeps {} extents", fragment(&mut m).unwrap());
+        let kept = fragment(&mut m).unwrap();
+        println!("hog keeps {kept} extents after {:?}", started.elapsed());
     }
     build(&mut m, big).unwrap();
     println!("sparse inode chunks: {}", sparse_chunks(&mut m));

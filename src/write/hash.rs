@@ -7,15 +7,14 @@
 /// of rotation per byte, taken four bytes at a time.
 pub(crate) fn name_hash(name: &[u8]) -> u32 {
     let mut hash = 0u32;
-    let mut chunks = name.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rest) = name.as_chunks::<4>();
+    for c in chunks {
         let mut word = 0u32;
         for &b in c {
             word = word.wrapping_shl(7) ^ u32::from(b);
         }
         hash = word ^ hash.rotate_left(28);
     }
-    let rest = chunks.remainder();
     if !rest.is_empty() {
         let mut word = 0u32;
         for &b in rest {
