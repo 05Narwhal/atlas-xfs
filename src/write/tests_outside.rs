@@ -252,6 +252,34 @@ fn outside_images() {
     }
 }
 
+/// Makes files of ever smaller sizes in `x2` until each size is refused.
+#[allow(clippy::print_stdout)]
+fn fill(fs: &XfsWrite, x2: NodeId, made: &mut u64) {
+    let mut sizes = Vec::new();
+    for len in [64u64 << 20, 4 << 20, 256 << 10, 16 << 10, 4096, 0] {
+        let mut count = 0u64;
+        loop {
+            let data = Data { len, seed: *made };
+            match create(fs, x2, &format!("fill {made:06}"), data) {
+                Ok(_) => *made += 1,
+                Err(Error::NoSpace { .. }) => break,
+                Err(e) => panic!("{len}: {e}"),
+            }
+            count += 1;
+            // Empty files go on as long as inodes can be had.
+            if len == 0 && count == 3000 {
+                break;
+            }
+        }
+        assert_clean(fs, &format!("full of {len}"));
+        sizes.push((len, count));
+    }
+    println!(
+        "filled: {sizes:?}, {} bytes free",
+        fs.info().free_bytes.unwrap()
+    );
+}
+
 /// Fills a volume until not one block more can be had, then works on it.
 /// `XFS_FULL_IMAGE` names the image; its manifest lands beside it.
 #[test]
@@ -264,29 +292,7 @@ fn outside_full() {
     let times = NewTimes::default();
     let x2 = fs.create_dir(fs.root(), "x2", &times).unwrap();
     let mut made = 0u64;
-    let mut sizes = Vec::new();
-    for len in [64u64 << 20, 4 << 20, 256 << 10, 16 << 10, 4096, 0] {
-        let mut count = 0u64;
-        loop {
-            let data = Data { len, seed: made };
-            match create(&fs, x2, &format!("fill {made:06}"), data) {
-                Ok(_) => made += 1,
-                Err(Error::NoSpace { .. }) => break,
-                Err(e) => panic!("{len}: {e}"),
-            }
-            count += 1;
-            // Empty files go on as long as inodes can be had.
-            if len == 0 && count == 3000 {
-                break;
-            }
-        }
-        assert_clean(&fs, &format!("full of {len}"));
-        sizes.push((len, count));
-    }
-    println!(
-        "filled: {sizes:?}, {} bytes free",
-        fs.info().free_bytes.unwrap()
-    );
+    fill(&fs, x2, &mut made);
     // Work at the brim: what cannot be done says so and leaves nothing.
     let mut refused = 0;
     for i in 0..made {
@@ -328,6 +334,8 @@ fn outside_full() {
     }
     assert_clean(&fs, "worked at the brim");
     println!("{made} made, {refused} refused for space");
+    // Full again, so that what the kernel gets is both worked on and full.
+    fill(&fs, x2, &mut made);
     std::fs::write(image.with_extension("manifest"), manifest(&fs)).unwrap();
     fs.close().unwrap();
     assert_clean(&open(target), "full, closed");
@@ -432,6 +440,8 @@ fn outside_cuts() {
             let after = manifest(&fs);
             drop(fs);
             let logged = record.writes.lock().unwrap().clone();
+            // Closed before the copy is removed.
+            drop(record);
             // The records are the last writes into the log before the blocks;
             // the unmount record is the last write of all.
             let total = logged.len();
