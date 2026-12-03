@@ -392,6 +392,48 @@ fn changes() -> Vec<Change> {
             fs.rename(at(fs, "x2/deep"), at(fs, "x2/big"), "deep moved")
         }),
         ("remove", |fs| fs.remove(at(fs, "x2/extra/attributed"))),
+        ("mkdir", |fs| {
+            fs.create_dir(at(fs, "x2/extra"), "cut folder", &NewTimes::default())
+                .map(drop)
+        }),
+        ("link", |fs| {
+            fs.link(at(fs, "x2/extra/linked"), at(fs, "x2/big"), "cut link")
+        }),
+        ("symlink", |fs| {
+            fs.create_link(
+                at(fs, "x2/extra"),
+                "cut symlink",
+                "linked",
+                LinkKind::Symlink { directory: false },
+                &NewTimes::default(),
+            )
+            .map(drop)
+        }),
+        ("xset", |fs| {
+            let mut value: &[u8] = &[5; 300];
+            fs.write_xattr(
+                at(fs, "x2/extra/attributed"),
+                "user.cut",
+                &mut value,
+                300,
+                &mut |_| ControlFlow::Continue(()),
+            )
+        }),
+        ("xremove", |fs| {
+            fs.remove_xattr(at(fs, "x2/extra/attributed"), "user.small")
+        }),
+        ("mode", |fs| fs.set_mode(at(fs, "x2/extra/owned"), 0o640)),
+        ("owner", |fs| fs.set_owner(at(fs, "x2/extra/owned"), 7, 8)),
+        ("times", |fs| {
+            let when = Timestamp::from_unix_nanos(1_000_000_000_000_000_001);
+            fs.set_times(
+                at(fs, "x2/extra/owned"),
+                &SetTimes {
+                    modified: Some(when),
+                    ..SetTimes::default()
+                },
+            )
+        }),
         ("overwrite", |fs| {
             let data = Data {
                 len: 6 << 20,
