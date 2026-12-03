@@ -19,6 +19,12 @@ use crate::{invalid, other, out_of_range};
 const WRITE_INCOMPAT: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x80;
 const INCOMPAT_SPARSE: u32 = 0x2;
 const INCOMPAT_META_UUID: u32 = 0x4;
+const INCOMPAT_FTYPE: u32 = 0x1;
+const INCOMPAT_BIGTIME: u32 = 0x8;
+const INCOMPAT_NREXT64: u32 = 0x20;
+const INCOMPAT_PARENT: u32 = 0x80;
+/// The superblock version bit of ASCII case-insensitive names.
+const VERSION_ASCII_CI: u16 = 0x4000;
 
 /// Read-only compatible features: the free inode B+tree, the reverse
 /// mapping, reference counts and inode B+tree block counts.
@@ -65,6 +71,19 @@ pub(crate) struct Geo {
     pub agfl_slots: u32,
     /// Blocks at the start of every AG that hold its headers.
     pub header_blocks: u32,
+    pub inode_size: u32,
+    /// Log2 of the inodes in a block.
+    pub inop_log: u8,
+    /// Fs blocks in a folder block, as a power of two.
+    pub dir_blk_log: u8,
+    /// Blocks an inode chunk starts on a multiple of.
+    pub ino_align: u32,
+    /// The same for a sparse half chunk.
+    pub spino_align: u32,
+    pub root_ino: u64,
+    pub bigtime: bool,
+    pub nrext64: bool,
+    pub parent: bool,
 }
 
 fn refuse(why: &'static str) -> Error {
@@ -113,6 +132,11 @@ impl Geo {
         if be32(sector, sb_at::LOGBLOCKS)? == 0 || be64(sector, 48)? == 0 {
             return Err(refuse("XFS volumes with an external log are not written"));
         }
+        if incompat & INCOMPAT_FTYPE == 0 || be16(sector, 100)? & VERSION_ASCII_CI != 0 {
+            return Err(refuse(
+                "XFS without file types, or with case-insensitive names, is not written",
+            ));
+        }
         let uuid_at = if incompat & INCOMPAT_META_UUID != 0 {
             sb_at::META_UUID
         } else {
@@ -155,6 +179,16 @@ impl Geo {
             inobtcnt: ro & RO_INOBTCNT != 0,
             agfl_slots,
             header_blocks,
+            inode_size: u32::try_from(base.geo.inode_size)
+                .map_err(|_| invalid("sb_inodesize", base.geo.inode_size))?,
+            inop_log: base.geo.inop_log,
+            dir_blk_log: base.geo.dir_blk_log,
+            ino_align: be32(sector, 180)?,
+            spino_align: be32(sector, 228)?,
+            root_ino: base.geo.root_ino,
+            bigtime: incompat & INCOMPAT_BIGTIME != 0,
+            nrext64: incompat & INCOMPAT_NREXT64 != 0,
+            parent: incompat & INCOMPAT_PARENT != 0,
         })
     }
 
@@ -209,6 +243,26 @@ impl Geo {
             .checked_shl(u32::from(self.ag_blk_log))
             .unwrap_or(0)
             | u64::from(agbno)
+    }
+
+    /// The inode number of AG inode `agino`.
+    pub fn ino(&self, agno: u32, agino: u32) -> u64 {
+        let shift = u32::from(self.ag_blk_log).saturating_add(u32::from(self.inop_log));
+        u64::from(agno).checked_shl(shift).unwrap_or(0) | u64::from(agino)
+    }
+
+    /// The AG and the number inside it of inode `ino`, inside the volume.
+    pub fn split_ino(&self, ino: u64) -> Result<(u32, u32)> {
+        let shift = u32::from(self.ag_blk_log).saturating_add(u32::from(self.inop_log));
+        let agno = ino.checked_shr(shift).unwrap_or(0);
+        let mask = 1u64.checked_shl(shift).unwrap_or(0).saturating_sub(1);
+        let agno = u32::try_from(agno).map_err(|_| invalid("inode number", ino))?;
+        let agino = u32::try_from(ino & mask).map_err(|_| invalid("inode number", ino))?;
+        let agbno = agino.checked_shr(u32::from(self.inop_log)).unwrap_or(0);
+        if agbno < self.header_blocks || agbno >= self.ag_len(agno)? {
+            return Err(invalid("inode number", ino));
+        }
+        Ok((agno, agino))
     }
 
     /// The AG and block of a packed block number.

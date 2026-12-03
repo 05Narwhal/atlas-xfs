@@ -24,7 +24,7 @@ use crate::{invalid, other};
 /// sets aside about 1/52 of an AG for the reverse mapping, reference count and
 /// free inode trees (`xfs_db agresv` on mkfs volumes of 19200 to 2^28 blocks
 /// per AG), so nothing else goes below that, and file data stops earlier.
-fn reserve(ag_len: u32, data: bool) -> u32 {
+pub(crate) fn reserve(ag_len: u32, data: bool) -> u32 {
     if data {
         (ag_len / 32).max(64)
     } else {

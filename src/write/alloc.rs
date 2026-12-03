@@ -10,8 +10,10 @@
 
 use atlas_fs_core::error::{Error, Result};
 
-use super::ag::{Ag, MAX_LEVELS, agf};
-use super::shapes::{Bno, Cnt, Free, KEY_MAX, Map, OWN_AG, OWN_REFC, Refc, Rmap, Shape, Tree};
+use super::ag::{Ag, MAX_LEVELS, agf, agi};
+use super::shapes::{
+    Bno, Cnt, Free, KEY_MAX, Map, OWN_AG, OWN_INOBT, OWN_REFC, Refc, Rmap, Shape, Tree,
+};
 use crate::{invalid, other};
 
 /// Blocks the free list may hold above what it needs before some are given
@@ -163,7 +165,78 @@ impl Ag<'_> {
                 self.add_agf_u32(agf::REFC_BLOCKS, 1)?;
                 Ok(block)
             }
+            Tree::Ino => self.take_inode_tree_block(agi::IBLOCKS),
+            Tree::Fino => self.take_inode_tree_block(agi::FBLOCKS),
         }
+    }
+
+    /// A block for an inode tree: an ordinary allocation the AGI counts.
+    fn take_inode_tree_block(&mut self, field: usize) -> Result<u32> {
+        let got = self.alloc_here(Want {
+            hint: None,
+            min: 1,
+            max: 1,
+            owner: OWN_INOBT,
+            offset: 0,
+        })?;
+        let Some((block, _)) = got else {
+            return Err(Error::NoSpace {
+                needed: 1,
+                free: 0,
+                what: "volume full",
+            });
+        };
+        if self.geo.inobtcnt {
+            self.add_agi_u32(field, 1)?;
+        }
+        Ok(block)
+    }
+
+    fn put_inode_tree_block(&mut self, field: usize, block: u32) -> Result<()> {
+        if self.geo.inobtcnt {
+            self.add_agi_u32(field, -1)?;
+        }
+        self.free_mapped(Map {
+            start: block,
+            count: 1,
+            owner: OWN_INOBT,
+            offset: 0,
+        })
+    }
+
+    /// Allocates exactly `len` blocks starting on a multiple of `align` and
+    /// records their owner. `None` when this AG has no such run.
+    pub fn alloc_aligned(&mut self, len: u32, align: u32, owner: u64) -> Result<Option<u32>> {
+        if len == 0 {
+            return Err(other("an allocation of nothing"));
+        }
+        let align = align.max(1);
+        self.fix_freelist()?;
+        let mut next = self.lookup_ge::<Cnt>([u64::from(len), 0, 0])?;
+        for _ in 0..LARGEST_TRIES {
+            let Some(rec) = next else {
+                break;
+            };
+            let start = rec.start.checked_next_multiple_of(align);
+            let fits = start.filter(|s| s.checked_add(len).is_some_and(|e| e <= rec.end()));
+            if let Some(start) = fits {
+                self.check_block(start)?;
+                let last = start.saturating_add(len.saturating_sub(1));
+                if self.geo.rmap && !self.overlapping::<Rmap>(start, last)?.is_empty() {
+                    return Err(invalid("a free block that has an owner", u64::from(start)));
+                }
+                self.remove_free(rec, start, len)?;
+                self.rmap_add(Map {
+                    start,
+                    count: len,
+                    owner,
+                    offset: 0,
+                })?;
+                return Ok(Some(start));
+            }
+            next = self.lookup_gt::<Cnt>(Cnt::key(&rec))?;
+        }
+        Ok(None)
     }
 
     /// Takes back a node of `tree` that is not used any more.
@@ -187,6 +260,8 @@ impl Ag<'_> {
                     offset: 0,
                 })
             }
+            Tree::Ino => self.put_inode_tree_block(agi::IBLOCKS, block),
+            Tree::Fino => self.put_inode_tree_block(agi::FBLOCKS, block),
         }
     }
 

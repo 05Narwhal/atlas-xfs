@@ -33,6 +33,16 @@ pub(crate) enum Kind {
     Agfl,
     /// A block of a per-AG B+tree.
     Btree,
+    /// A piece of an inode chunk, holding inodes of this many bytes, each with
+    /// its own checksum.
+    Inodes(u16),
+    /// A folder data, single block or free index block.
+    Dir,
+    /// A block that starts with the 56 byte folder and attribute header
+    /// (hash index and attribute leaf), or a remote value or link block.
+    Da,
+    /// A block of an inode's extent B+tree.
+    Bmbt,
 }
 
 impl Kind {
@@ -44,6 +54,10 @@ impl Kind {
             Self::Agi => 312,
             Self::Agfl => 32,
             Self::Btree => 52,
+            Self::Inodes(_) => 100,
+            Self::Dir => 4,
+            Self::Da => 12,
+            Self::Bmbt => 64,
         }
     }
 }
@@ -70,6 +84,32 @@ pub(crate) struct Buffers {
 /// Puts the checksum of `data` in its place.
 pub(crate) fn seal(kind: Kind, data: &mut [u8]) -> Result<()> {
     let at = kind.crc_at();
+    if let Kind::Inodes(size) = kind {
+        for inode in data.chunks_mut(usize::from(size).max(1)) {
+            seal_one(at, inode)?;
+        }
+        return Ok(());
+    }
+    seal_one(at, data)
+}
+
+/// Whether the checksums of `data` are right.
+fn sealed(kind: Kind, data: &[u8]) -> Result<bool> {
+    let at = kind.crc_at();
+    let one =
+        |piece: &[u8]| -> Result<bool> { Ok(crc32c_zeroed(piece, at) == Some(le32(piece, at)?)) };
+    if let Kind::Inodes(size) = kind {
+        for inode in data.chunks(usize::from(size).max(1)) {
+            if !one(inode)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    one(data)
+}
+
+fn seal_one(at: usize, data: &mut [u8]) -> Result<()> {
     let crc =
         crc32c_zeroed(data, at).ok_or_else(|| other("a buffer too short for its checksum"))?;
     at.checked_add(4)
@@ -107,8 +147,7 @@ impl Buffers {
             Entry::Vacant(slot) => {
                 let mut data = vec![0u8; len];
                 self.target.read_at(offset, &mut data)?;
-                let at = kind.crc_at();
-                if crc32c_zeroed(&data, at) != Some(le32(&data, at)?) {
+                if !sealed(kind, &data)? {
                     return Err(bad_crc("XFS metadata", offset));
                 }
                 slot.insert(Buf {

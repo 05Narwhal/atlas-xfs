@@ -56,6 +56,9 @@ pub(crate) mod agi {
     pub const UUID: usize = 296;
     pub const FREE_ROOT: usize = 328;
     pub const FREE_LEVEL: usize = 332;
+    pub const NEWINO: usize = 32;
+    pub const IBLOCKS: usize = 336;
+    pub const FBLOCKS: usize = 340;
 }
 
 /// AGFL header: magic, sequence, UUID, LSN, CRC; then the block numbers.
@@ -168,6 +171,24 @@ impl<'a> Ag<'a> {
             return Err(invalid("agi_length", u64::from(be32(b, agi::LENGTH)?)));
         }
         Ok(b)
+    }
+
+    pub fn agi_u32(&mut self, field: usize) -> Result<u32> {
+        be32(self.agi_sector()?, field)
+    }
+
+    pub fn set_agi_u32(&mut self, field: usize, value: u32) -> Result<()> {
+        self.agi_sector()?;
+        put32(self.header_mut(AGI_SECTOR, Kind::Agi)?, field, value)
+    }
+
+    pub fn add_agi_u32(&mut self, field: usize, delta: i64) -> Result<()> {
+        let old = self.agi_u32(field)?;
+        let new = i64::from(old)
+            .checked_add(delta)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| invalid("AGI counter", u64::from(old)))?;
+        self.set_agi_u32(field, new)
     }
 
     pub fn agf_u32(&mut self, field: usize) -> Result<u32> {
@@ -331,17 +352,25 @@ impl<'a> Ag<'a> {
             Tree::Cnt => (agf::CNT_ROOT, agf::CNT_LEVEL),
             Tree::Rmap => (agf::RMAP_ROOT, agf::RMAP_LEVEL),
             Tree::Refc => (agf::REFC_ROOT, agf::REFC_LEVEL),
+            Tree::Ino => (agi::ROOT, agi::LEVEL),
+            Tree::Fino => (agi::FREE_ROOT, agi::FREE_LEVEL),
         }
     }
 
     /// The root block and height of `tree`.
     pub fn root(&mut self, tree: Tree) -> Result<(u32, u32)> {
-        if (tree == Tree::Rmap && !self.geo.rmap) || (tree == Tree::Refc && !self.geo.reflink) {
+        if (tree == Tree::Rmap && !self.geo.rmap)
+            || (tree == Tree::Refc && !self.geo.reflink)
+            || (tree == Tree::Fino && !self.geo.finobt)
+        {
             return Err(other("the volume has no such tree"));
         }
         let (root_at, level_at) = Self::root_fields(tree);
-        let root = self.agf_u32(root_at)?;
-        let level = self.agf_u32(level_at)?;
+        let (root, level) = if matches!(tree, Tree::Ino | Tree::Fino) {
+            (self.agi_u32(root_at)?, self.agi_u32(level_at)?)
+        } else {
+            (self.agf_u32(root_at)?, self.agf_u32(level_at)?)
+        };
         self.check_block(root)?;
         if level == 0 || level > MAX_LEVELS {
             return Err(invalid("AGF tree level", u64::from(level)));
@@ -358,6 +387,10 @@ impl<'a> Ag<'a> {
             });
         }
         let (root_at, level_at) = Self::root_fields(tree);
+        if matches!(tree, Tree::Ino | Tree::Fino) {
+            self.set_agi_u32(root_at, root)?;
+            return self.set_agi_u32(level_at, level);
+        }
         self.set_agf_u32(root_at, root)?;
         self.set_agf_u32(level_at, level)
     }

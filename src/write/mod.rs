@@ -15,11 +15,15 @@ use crate::other;
 
 pub(crate) mod ag;
 pub(crate) mod alloc;
+pub(crate) mod bmap;
 pub(crate) mod btree;
 pub(crate) mod buf;
 pub(crate) mod busy;
 pub(crate) mod check;
 pub(crate) mod geo;
+pub(crate) mod hash;
+pub(crate) mod ialloc;
+pub(crate) mod inode;
 pub(crate) mod refcount;
 pub(crate) mod rmap;
 pub(crate) mod shapes;

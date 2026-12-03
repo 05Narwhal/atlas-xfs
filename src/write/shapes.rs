@@ -29,6 +29,10 @@ pub(crate) enum Tree {
     Rmap,
     /// How many files share a block.
     Refc,
+    /// The inode chunks.
+    Ino,
+    /// The inode chunks with a free inode.
+    Fino,
 }
 
 /// One kind of tree.
