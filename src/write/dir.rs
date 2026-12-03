@@ -530,6 +530,16 @@ impl Space {
         }
     }
 
+    /// Moves a short folder out into a block of its own.
+    pub(crate) fn dir_unshorten(&mut self, inode: &mut Inode) -> Result<()> {
+        let s = self.shape(inode)?;
+        let Fork::Local(bytes) = &inode.data else {
+            return Err(other("the folder is not short"));
+        };
+        let short = Short::parse(bytes)?;
+        self.short_to_block(inode, &s, &short)
+    }
+
     fn short_to_block(&mut self, inode: &mut Inode, s: &Shape, short: &Short) -> Result<()> {
         let mut map = Mapping::default();
         self.map_new(s.owner, Which::Data, &mut map, 0, s.count)?;

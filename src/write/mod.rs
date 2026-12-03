@@ -15,6 +15,7 @@ use crate::other;
 
 pub(crate) mod ag;
 pub(crate) mod alloc;
+pub(crate) mod attr;
 pub(crate) mod bmap;
 pub(crate) mod btree;
 pub(crate) mod buf;
