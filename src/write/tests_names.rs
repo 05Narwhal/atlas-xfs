@@ -451,6 +451,15 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
     m.attr("/remote", "user.small", Some(b"1"))?;
     m.attr("/sf", "user.on-a-folder", Some(&bytes(32, 200)))?;
     m.attr("/leaf", "user.on-a-leaf-folder", Some(&bytes(33, 3000)))?;
+    // Together too large for one leaf, though each would stay in it alone.
+    m.file("/bulky", 23, 100)?;
+    for i in 0..4 {
+        m.attr(
+            "/bulky",
+            &format!("user.bulk{i}"),
+            Some(&bytes(200 + i, 1900)),
+        )?;
+    }
     m.attr("/long-link", "trusted.on-a-link", Some(b"y"))?;
     // Replaced, shrunk back into the inode, and emptied.
     m.attr("/tagged", "user.colour", Some(&bytes(34, 600)))?;

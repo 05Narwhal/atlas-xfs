@@ -80,6 +80,43 @@ impl Attr {
     }
 }
 
+/// Which values of `list` go into remote blocks so that one leaf block of
+/// `size` bytes holds it: those too large to stay (three quarters of a
+/// block), then the largest others until it fits. `None` when it cannot.
+fn remote_choice(list: &[Attr], size: usize) -> Option<Vec<usize>> {
+    let local_max = (size / 2).saturating_add(size / 4);
+    let mut used = LEAF_HDR;
+    let mut away = Vec::new();
+    // What moving a local value out would save, and which it is.
+    let mut could = Vec::new();
+    for (i, a) in list.iter().enumerate() {
+        let name = a.name.len();
+        let entry = match &a.value {
+            Value::Bytes(v) => {
+                let local = local_size(name, v.len());
+                if local >= local_max {
+                    away.push(i);
+                    remote_size(name)
+                } else {
+                    if a.flags & PARENT == 0 && local > remote_size(name) {
+                        could.push((local.saturating_sub(remote_size(name)), i));
+                    }
+                    local
+                }
+            }
+            Value::Remote { .. } => remote_size(name),
+        };
+        used = used.saturating_add(entry).saturating_add(8);
+    }
+    could.sort_unstable();
+    while used > size {
+        let (saved, i) = could.pop()?;
+        used = used.saturating_sub(saved);
+        away.push(i);
+    }
+    Some(away)
+}
+
 /// The value of a parent pointer: the parent's inode number and generation.
 pub(crate) fn parent_value(parent: u64, generation: u32) -> Vec<u8> {
     let mut v = parent.to_be_bytes().to_vec();
@@ -402,30 +439,19 @@ impl Space {
             self.make_room_in_inode(inode)?;
         }
         let size = self.geo.block_size as usize;
-        let local_max = (size / 2).saturating_add(size / 4);
-        let used = list.iter().fold(LEAF_HDR, |n, a| {
-            let name = a.name.len();
-            let entry = match &a.value {
-                Value::Bytes(v) if local_size(name, v.len()) < local_max => {
-                    local_size(name, v.len())
-                }
-                _ => remote_size(name),
-            };
-            n.saturating_add(entry).saturating_add(8)
-        });
-        if used > size {
-            return Err(Error::unsupported(
+        let away = remote_choice(&list, size).ok_or_else(|| {
+            Error::unsupported(
                 "this many attributes or hard links on one file are not written: use Linux",
-            ));
-        }
+            )
+        })?;
         if map.block(0).is_none() {
             self.map_new(inode.ino, Which::Attr, &mut map, 0, 1)?;
         }
-        for a in &mut list {
+        for (i, a) in list.iter_mut().enumerate() {
             let Value::Bytes(v) = &a.value else {
                 continue;
             };
-            if local_size(a.name.len(), v.len()) < local_max {
+            if !away.contains(&i) {
                 continue;
             }
             let blocks = u32::try_from((v.len() as u64).div_ceil(room).max(1))
