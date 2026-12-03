@@ -501,6 +501,18 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
             m.remove(&format!("/links/to_two_{i}"))?;
         }
     }
+    // Parent pointers left in leaf form for the outside checks (the loop
+    // above shrinks `/file2` back into the inode): one file with a few more
+    // links than the inode holds, one with a leaf nearly full.
+    m.file("/hub", 41, 10)?;
+    m.file("/hub-full", 42, 10)?;
+    m.dir("/hubs")?;
+    for i in 0..if small { 14 } else { 30 } {
+        m.link("/hub", &format!("/hubs/hub_name_{i}"))?;
+    }
+    for i in 0..links {
+        m.link("/hub-full", &format!("/hubs/full_name_{i}"))?;
+    }
     m.remove("/scattered")?;
     m.remove("/long-link")?;
     m.remove("/remote")?;
