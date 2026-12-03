@@ -2,9 +2,9 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-xfs.svg)](https://crates.io/crates/atlas-xfs) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-xfs/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-xfs/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-xfs.svg)
 
-**A read-only XFS reader for versions 4 and 5.**
+**An XFS reader for versions 4 and 5, and a writer for version 5.**
 
-`atlas-xfs` mounts an XFS volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so folders, names, file content and allocation come through the same trait as every other `atlas-*` reader.
+`atlas-xfs` mounts an XFS volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so folders, names, file content and allocation come through the same trait as every other `atlas-*` crate. On a `BlockTarget` it also mounts for writing (`FileSystemWrite`), with no driver and no mount through the host.
 
 ## Features
 
@@ -12,6 +12,12 @@
 - **Shortform, block, leaf and node** directories.
 - **Extent-list and B-tree** data forks.
 - Big timestamps.
+
+Writing (version 5):
+
+- Files and folders: create, overwrite, rename, move, remove; hard links, symbolic links, extended attributes, mode, owner and times.
+- **Every operation is one logged transaction** in the volume's own log, which Linux replays after a cut; the writer replays what it logged itself.
+- Reference-counted (reflink) and reverse-mapped volumes, free inode trees, sparse inode chunks, big timestamps, large extent counts and parent pointers are kept right.
 
 ## Quick start
 
@@ -34,21 +40,50 @@ for entry in batch.iter() {
 }
 ```
 
+## Writing
+
+```rust,no_run
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::sync::Arc;
+
+use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes};
+use atlas_fs_core::io::file::FileTarget;
+
+let target = Arc::new(FileTarget::open(Path::new("volume.img"))?);
+let volume = atlas_xfs::mount_writable(target, atlas_xfs::WriteOptions::default())?;
+let writer = volume.writer().expect("mounted writable");
+let data = b"hello";
+writer.create_file(
+    volume.root(),
+    "greeting.txt",
+    &mut &data[..],
+    data.len() as u64,
+    &NewTimes::default(),
+    &mut |_| ControlFlow::Continue(()),
+)?;
+writer.close()?;
+```
+
 ## How it works
 
 A node id is the inode number. Metadata read from the disk is checked before use: every length, offset and count, the checksum of version 5 blocks and inodes, and the owner and number each one records.
 
 ## Limits
 
-Read-only. The log is never replayed, so a volume that was not unmounted cleanly may show the state before its last changes. Not supported: realtime files, extended attributes, the free-space map, and the metadata directory feature of the newest kernels. Lookups scan the directory rather than using the hash index.
+Reading: the log is never replayed by `mount`, so a volume that was not unmounted cleanly may show the state before its last changes. Not supported: realtime files, extended attributes (the writable mount has them), the free-space map, and the metadata directory feature of the newest kernels. Lookups scan the directory rather than using the hash index.
+
+Writing is refused, with the reason, for: version 4 volumes, quotas, a realtime section, an external log, features the writer does not know, volumes without file types or with case-insensitive names, and a log that holds changes only Linux can replay (mount it on Linux once). A folder block stored in pieces, a file with more hard links or attributes than one leaf block holds (about a hundred links), and a change too large for the log are refused for that operation. Holes and compression in new files are not written. File data is written once, to free blocks; blocks shared by reflink are never written in place.
+
+The writer keeps back about 1/32 of every allocation group for the volume's own trees.
 
 ## Safety and robustness
 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writes only when asked.** `mount` never writes. `mount_writable` writes nothing to a volume it refuses; the one thing it writes unasked is the replay of its own log after a cut.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the reader on arbitrary bytes and the writer on damaged volumes and logs.
 
 ## Feature flags
 
@@ -90,7 +125,7 @@ Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-A
 | [`atlas-hfs`](https://github.com/05Narwhal/atlas-hfs) | Read classic HFS (Mac OS Standard) volumes: master directory block, catalog and extents B-trees, forks, Mac text encodings |
 | [`atlas-apfs`](https://github.com/05Narwhal/atlas-apfs) | Read APFS containers: checkpoints, object maps, volumes, snapshots, sealed volumes, extended attributes and decmpfs compression |
 | [`atlas-btrfs`](https://github.com/05Narwhal/atlas-btrfs) | Read Btrfs volumes: chunk map, subvolumes, inline, regular and sparse extents, zlib, LZO and zstd compression, crc32c checksums |
-| [`atlas-xfs`](https://github.com/05Narwhal/atlas-xfs) | Read XFS volumes, versions 4 and 5: shortform, block, leaf and node directories, extent and B-tree data forks |
+| [`atlas-xfs`](https://github.com/05Narwhal/atlas-xfs) | Read XFS volumes, versions 4 and 5; write version 5 with its own log |
 | [`atlas-iso9660`](https://github.com/05Narwhal/atlas-iso9660) | Read ISO 9660 (ECMA-119) discs with Joliet and Rock Ridge extensions |
 | [`atlas-udf`](https://github.com/05Narwhal/atlas-udf) | Read UDF (ECMA-167, OSTA UDF 1.02 to 2.60) discs and images: metadata partitions, extended entries, sparse files |
 | [`atlas-dmg`](https://github.com/05Narwhal/atlas-dmg) | Read Apple disk images (UDIF .dmg): zlib, bzip2, LZFSE, LZMA and ADC chunks, plus a bounded property list parser |

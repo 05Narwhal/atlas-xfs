@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Writing XFS version 5 (`mount_writable`): files, folders, hard and symbolic links, extended attributes, mode, owner and times, each operation one logged transaction.
+- The volume identity changes with every write, renames included.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.

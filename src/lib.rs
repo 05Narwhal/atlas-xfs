@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! XFS, read-only: versions 4 and 5 (with checksums), shortform, block, leaf
-//! and node directories, extent and B-tree data forks, big timestamps.
+//! XFS: versions 4 and 5 (with checksums), shortform, block, leaf and node
+//! directories, extent and B-tree data forks, big timestamps. Version 5 is
+//! also written, through [`mount_writable`]; [`mount`] never writes.
 //!
 //! A node id is the inode number. Metadata read from the disk is checked
 //! before use: every length, offset and count, the checksum of version 5
@@ -10,7 +11,7 @@
 //! never replayed, so a volume that was not unmounted cleanly may show the
 //! state before its last changes.
 //!
-//! Not supported: realtime files, extended attributes, the free-space map
+//! Not supported by [`mount`]: realtime files, extended attributes, the free-space map
 //! (so no shading on the disk strip), the metadata directory feature of the
 //! newest kernels, and names that the hash index would find faster (lookups
 //! scan the directory).
