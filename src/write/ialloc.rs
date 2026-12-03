@@ -178,6 +178,11 @@ impl Ag<'_> {
                 None => self.lookup_le::<Finobt>(at),
             };
         }
+        // The newest chunk first: it is the likeliest to have room.
+        let newest = self.agi_u32(agi::NEWINO)?;
+        if let Some(c) = self.chunk_of(newest)?.filter(|c| c.free_count > 0) {
+            return Ok(Some(c));
+        }
         let mut next = self.lookup_ge::<Inobt>([0, 0, 0])?;
         for _ in 0..SCAN_LIMIT {
             match next {

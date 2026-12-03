@@ -18,7 +18,9 @@ use atlas_fs_core::io::file::FileTarget;
 use super::attr::ROOT;
 use super::bmap::{Ext, MAX_LEN, Which};
 use super::dir::Form;
+use super::ialloc::Inobt;
 use super::inode::{Fork, S_IFDIR, S_IFLNK, S_IFREG, Time};
+use super::shapes::OFF_UNWRITTEN;
 use super::space::{Request, Space};
 use super::tests::{Overlay, fixture};
 use crate::{mount, other};
@@ -535,6 +537,93 @@ fn build(m: &mut Maker, big: usize) -> Result<()> {
     m.commit()
 }
 
+/// Fills the volume with a file of four block extents and gives every other
+/// one back: no whole inode chunk fits any more, and extent trees get deep.
+/// Returns the number of extents the file keeps.
+fn fragment(m: &mut Maker) -> Result<usize> {
+    let top = m.space.geo.root_ino;
+    let ino = m.space.create_node(top, b"hog", S_IFREG | 0o600, NOW)?;
+    let mut inode = m.space.read_inode(ino)?;
+    let mut off = 0u64;
+    let mut pieces = Vec::new();
+    loop {
+        match m.space.allocate(Request {
+            hint: None,
+            min: 4,
+            max: 4,
+            owner: ino,
+            offset: off | OFF_UNWRITTEN,
+        }) {
+            Ok((start, len)) => {
+                pieces.push(Ext {
+                    off,
+                    start,
+                    len,
+                    unwritten: true,
+                });
+                off += u64::from(len);
+            }
+            Err(atlas_fs_core::error::Error::NoSpace { .. }) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let Fork::Map(map) = &mut inode.data else {
+        return Err(other("a file without a block map"));
+    };
+    for e in pieces {
+        if (e.start & 7) < 4 && (e.start >> 3) % 2 == 0 {
+            m.space
+                .free(e.start, e.len, ino, e.rmap_offset(Which::Data))?;
+        } else {
+            map.insert(e)?;
+        }
+    }
+    let kept = map.extents.len();
+    inode.size = off * u64::from(m.space.geo.block_size);
+    m.space.write_inode(&mut inode)?;
+    Ok(kept)
+}
+
+fn sparse_chunks(m: &mut Maker) -> usize {
+    let mut found = 0;
+    for agno in 0..m.space.geo.ag_count {
+        let mut ag = m.space.ag(agno).unwrap();
+        let (chunks, _) = ag.audit::<Inobt>().unwrap();
+        found += chunks.iter().filter(|c| c.holes != 0).count();
+    }
+    found
+}
+
+#[test]
+fn a_fragmented_volume_gets_sparse_inode_chunks_and_extent_trees() {
+    let disk = Overlay::new(fixture("w_default"));
+    let mut m = Maker::new(disk.clone()).unwrap();
+    assert!(fragment(&mut m).unwrap() > 1000);
+    m.commit().unwrap();
+    build(&mut m, 6000).unwrap();
+    assert!(sparse_chunks(&mut m) > 0);
+    m.read_back(disk.clone());
+    // The big file's extent tree reads back, and it all goes away again.
+    let mut space = Space::open(disk).unwrap();
+    let root = space.read_inode(space.geo.root_ino).unwrap();
+    let hog = space.dir_lookup(&root, b"hog").unwrap().unwrap();
+    assert!(
+        space
+            .read_inode(hog.ino)
+            .unwrap()
+            .data
+            .mapping()
+            .unwrap()
+            .tree
+            .len()
+            > 2
+    );
+    space.remove_name(space.geo.root_ino, b"hog", NOW).unwrap();
+    space.sync_super().unwrap();
+    space.write_back().unwrap();
+    assert!(space.check(true).unwrap().problems.is_empty());
+}
+
 fn on_fixture(name: &str, big: usize) {
     let disk = Overlay::new(fixture(name));
     let mut m = Maker::new(disk.clone()).unwrap();
@@ -605,7 +694,11 @@ fn names_image() {
     let target = Arc::new(FileTarget::open(std::path::Path::new(&image)).expect("the image"));
     let mut m = Maker::new(target.clone()).unwrap();
     let started = std::time::Instant::now();
+    if std::env::var_os("XFS_NAMES_FRAGMENT").is_some() {
+        println!("hog keeps {} extents", fragment(&mut m).unwrap());
+    }
     build(&mut m, big).unwrap();
+    println!("sparse inode chunks: {}", sparse_chunks(&mut m));
     println!("built in {:?}", started.elapsed());
     m.read_back(target);
     std::fs::write(manifest, m.manifest()).expect("the manifest");
