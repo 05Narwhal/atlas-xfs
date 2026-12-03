@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The metadata blocks one transaction reads and changes, held in memory
+//! until the commit. Nothing reaches the target before then.
+//!
+//! A buffer keeps what was on the target as well, so the log can record
+//! exactly the ranges that changed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use atlas_fs_core::error::Result;
+use atlas_fs_core::io::block::BlockTarget;
+
+use crate::bytes::le32;
+use crate::crc::crc32c_zeroed;
+use crate::{bad_crc, other};
+
+/// Clean buffers kept after a commit; more than this and the cache is dropped.
+const KEEP: usize = 4096;
+
+/// What a buffer holds, which says where its checksum is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A superblock sector.
+    Super,
+    /// An AG's free space header.
+    Agf,
+    /// An AG's inode header.
+    Agi,
+    /// An AG's free list.
+    Agfl,
+    /// A block of a per-AG B+tree.
+    Btree,
+}
+
+impl Kind {
+    /// Offset of the CRC32C inside the buffer.
+    pub fn crc_at(self) -> usize {
+        match self {
+            Self::Super => 224,
+            Self::Agf => 216,
+            Self::Agi => 312,
+            Self::Agfl => 32,
+            Self::Btree => 52,
+        }
+    }
+}
+
+/// One metadata block or sector.
+#[derive(Debug)]
+pub(crate) struct Buf {
+    pub kind: Kind,
+    pub data: Vec<u8>,
+    /// What the target holds; `None` for a block made in this transaction.
+    pub original: Option<Vec<u8>>,
+    pub dirty: bool,
+}
+
+/// The buffers of one transaction, by byte offset on the target.
+pub(crate) struct Buffers {
+    target: Arc<dyn BlockTarget>,
+    map: BTreeMap<u64, Buf>,
+    /// Blocks that stopped being metadata in this transaction: the log must
+    /// cancel older records of them.
+    stale: BTreeSet<u64>,
+}
+
+/// Puts the checksum of `data` in its place.
+pub(crate) fn seal(kind: Kind, data: &mut [u8]) -> Result<()> {
+    let at = kind.crc_at();
+    let crc =
+        crc32c_zeroed(data, at).ok_or_else(|| other("a buffer too short for its checksum"))?;
+    at.checked_add(4)
+        .and_then(|end| data.get_mut(at..end))
+        .ok_or_else(|| other("a buffer too short for its checksum"))?
+        .copy_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+impl Buffers {
+    pub fn new(target: Arc<dyn BlockTarget>) -> Self {
+        Self {
+            target,
+            map: BTreeMap::new(),
+            stale: BTreeSet::new(),
+        }
+    }
+
+    /// The buffer at `offset`, read and checked on first use.
+    pub fn read(&mut self, offset: u64, len: usize, kind: Kind) -> Result<&[u8]> {
+        self.load(offset, len, kind).map(|b| b.data.as_slice())
+    }
+
+    /// The same buffer for changing; it counts as changed.
+    pub fn change(&mut self, offset: u64, len: usize, kind: Kind) -> Result<&mut [u8]> {
+        let buf = self.load(offset, len, kind)?;
+        buf.dirty = true;
+        Ok(buf.data.as_mut_slice())
+    }
+
+    fn load(&mut self, offset: u64, len: usize, kind: Kind) -> Result<&mut Buf> {
+        use std::collections::btree_map::Entry;
+        let buf = match self.map.entry(offset) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let mut data = vec![0u8; len];
+                self.target.read_at(offset, &mut data)?;
+                let at = kind.crc_at();
+                if crc32c_zeroed(&data, at) != Some(le32(&data, at)?) {
+                    return Err(bad_crc("XFS metadata", offset));
+                }
+                slot.insert(Buf {
+                    kind,
+                    original: Some(data.clone()),
+                    data,
+                    dirty: false,
+                })
+            }
+        };
+        if buf.kind != kind || buf.data.len() != len {
+            return Err(other("one block is two kinds of metadata"));
+        }
+        Ok(buf)
+    }
+
+    /// A block that becomes metadata now: what it held does not matter.
+    pub fn create(&mut self, offset: u64, kind: Kind, data: Vec<u8>) {
+        self.stale.remove(&offset);
+        let original = self.map.remove(&offset).and_then(|b| b.original);
+        self.map.insert(
+            offset,
+            Buf {
+                kind,
+                data,
+                original,
+                dirty: true,
+            },
+        );
+    }
+
+    /// A block that stops being metadata: it is not written.
+    pub fn forget(&mut self, offset: u64) {
+        self.map.remove(&offset);
+        self.stale.insert(offset);
+    }
+
+    /// Writes every changed buffer in place and flushes. This is not atomic:
+    /// the logged commit replaces it.
+    pub fn write_back(&mut self) -> Result<()> {
+        for (&offset, buf) in &mut self.map {
+            if buf.dirty {
+                seal(buf.kind, &mut buf.data)?;
+                self.target.write_at(offset, &buf.data)?;
+            }
+        }
+        self.target.flush()?;
+        for buf in self.map.values_mut() {
+            if buf.dirty {
+                buf.dirty = false;
+                buf.original = Some(buf.data.clone());
+            }
+        }
+        self.stale.clear();
+        if self.map.len() > KEEP {
+            self.map.clear();
+        }
+        Ok(())
+    }
+
+    /// Drops every change.
+    pub fn discard(&mut self) {
+        self.map.clear();
+        self.stale.clear();
+    }
+
+    /// The changed buffers, in offset order.
+    pub fn dirty(&self) -> impl Iterator<Item = (u64, &Buf)> {
+        self.map
+            .iter()
+            .filter(|(_, b)| b.dirty)
+            .map(|(&o, b)| (o, b))
+    }
+
+    /// Blocks that stopped being metadata since the last commit.
+    pub fn stale(&self) -> impl Iterator<Item = u64> + '_ {
+        self.stale.iter().copied()
+    }
+}

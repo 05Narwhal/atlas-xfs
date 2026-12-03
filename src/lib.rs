@@ -82,6 +82,7 @@ mod crc;
 mod dir;
 mod inode;
 mod sb;
+mod write;
 
 // Seed inputs for the fuzz targets; `volumes()` is shared with Disk Atlas, which adds the probe heads.
 #[cfg(any(test, feature = "test-util"))]

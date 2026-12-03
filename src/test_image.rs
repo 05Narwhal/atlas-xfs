@@ -116,7 +116,7 @@ impl BlockSource for Patched {
     }
 }
 
-fn load_packed(compressed: &[u8]) -> Arc<Sparse> {
+pub(crate) fn load_packed(compressed: &[u8]) -> Arc<Sparse> {
     let pack = zstd::stream::decode_all(compressed).expect("decompress the fixture");
     Arc::new(Sparse::parse(&pack))
 }
