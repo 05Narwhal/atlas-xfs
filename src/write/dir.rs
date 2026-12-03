@@ -191,6 +191,16 @@ impl Space {
         Ok(())
     }
 
+    /// The folder that holds the folder `inode`: its "..".
+    pub fn dir_parent(&mut self, inode: &Inode) -> Result<u64> {
+        if let Fork::Local(bytes) = &inode.data {
+            return Ok(Short::parse(bytes)?.parent);
+        }
+        self.dir_lookup(inode, b"..")?
+            .map(|e| e.ino)
+            .ok_or_else(|| invalid("folder without \"..\"", inode.ino))
+    }
+
     pub fn dir_form(&mut self, inode: &Inode) -> Result<Form> {
         let shape = self.shape(inode)?;
         let map = match &inode.data {

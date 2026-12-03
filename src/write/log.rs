@@ -9,15 +9,22 @@
 //! recovery does it, and so does [`Log::inspect`] for the records this module
 //! writes.
 //!
-//! Each transaction is written from the first block of the log with the
-//! cycle number one higher than the cycle there, so that the head is found
-//! by the usual cycle search and nothing has to wrap. The layout of records
-//! and items is the one `xfs_logprint` prints for logs the kernel wrote (the
+//! Records follow each other from the head. One that would run past the end
+//! goes to the start of the log under the next cycle number, after the blocks
+//! left over are given the old one, so that the usual cycle search finds the
+//! head. The layout of records and items is the one `xfs_logprint` prints for logs the kernel wrote (the
 //! "Changes during build" notes of lane X, unit X3): record headers and
 //! operation headers are big-endian, the items inside are little-endian,
 //! the first word of every 512 byte block of a record is replaced by the
 //! cycle number (the real words ride in the header), and the record checksum
-//! covers 328 bytes of header and then the block data as stored.
+//! covers 328 bytes of header and then the block data as stored, which is
+//! always whole blocks.
+//!
+//! Buffers are replayed byte for byte. Inode blocks are logged as inode
+//! buffers *without* the inode flag (with it the kernel takes only the
+//! unlinked list from them), and the blocks written in place keep their old
+//! log sequence numbers, so that a replay never skips a block a cut-off
+//! write left half done.
 
 use std::sync::Arc;
 
@@ -47,13 +54,14 @@ const LI_BUF: u16 = 0x123C;
 /// carry checksums it fills in when it writes them back, so only logs that
 /// hold nothing else are taken in here.
 const OWN_TYPE: u32 = 0x5841_5833;
-const BLF_INODE_BUF: u16 = 0x1;
 const BLF_CANCEL: u16 = 0x4;
 const UNMOUNT_TID: u32 = 0xB0C0_D0D0;
 /// Bytes of a buffer item's data one region carries at most.
 pub(crate) const MAX_REGION: usize = 16 * 1024;
 /// The size of one piece of a buffer the bitmap of an item names.
 pub(crate) const CHUNK: usize = 128;
+/// Pieces a 512 byte block holds.
+const PER_BLOCK: u64 = (BB / CHUNK) as u64;
 /// Largest record header a log may claim.
 const MAX_RECORD: u32 = 1 << 20;
 
@@ -97,7 +105,7 @@ pub(crate) fn item_flags(kind: super::buf::Kind, data: &[u8]) -> u16 {
         Kind::Agi => (7, 0),
         Kind::Agfl => (6, 0),
         Kind::Btree | Kind::Bmbt => (4, 0),
-        Kind::Inodes(_) => (8, BLF_INODE_BUF),
+        Kind::Inodes(_) => (8, 0),
         Kind::Dir => (
             match be32(data, 0).unwrap_or(0) {
                 0x5844_4233 => 10,
@@ -185,7 +193,11 @@ pub(crate) fn make_items(
 fn op(tid: u32, client: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(payload.len().saturating_add(12));
     v.extend_from_slice(&tid.to_be_bytes());
-    v.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(u32::MAX).to_be_bytes());
+    v.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
     v.push(client);
     v.push(flags);
     v.extend_from_slice(&[0, 0]);
@@ -208,9 +220,17 @@ fn buf_format(item: &BufItem) -> Vec<u8> {
     }
     let mut v = Vec::with_capacity(20usize.saturating_add(words.saturating_mul(4)));
     v.extend_from_slice(&LI_BUF.to_le_bytes());
-    v.extend_from_slice(&u16::try_from(item.runs.len().saturating_add(1)).unwrap_or(u16::MAX).to_le_bytes());
+    v.extend_from_slice(
+        &u16::try_from(item.runs.len().saturating_add(1))
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
     v.extend_from_slice(&item.flags.to_le_bytes());
-    v.extend_from_slice(&u16::try_from(item.len / BB).unwrap_or(u16::MAX).to_le_bytes());
+    v.extend_from_slice(
+        &u16::try_from(item.len / BB)
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
     v.extend_from_slice(&item.daddr.to_le_bytes());
     v.extend_from_slice(&u32::try_from(words).unwrap_or(u32::MAX).to_le_bytes());
     for w in map {
@@ -231,11 +251,14 @@ pub(crate) struct Log {
     /// Blocks the last transaction's records took.
     head: u64,
     tid: u32,
+    /// The sequence number of the last record looked at or written.
+    last: u64,
 }
 
 fn unsupported_log() -> Error {
     Error::ReadOnly {
-        reason: "the log holds changes only Linux can replay: mount the volume on Linux once".into(),
+        reason: "the log holds changes only Linux can replay: mount the volume on Linux once"
+            .into(),
     }
 }
 
@@ -250,7 +273,14 @@ impl Log {
             cycle: 0,
             head: 0,
             tid: 0x1000_0001,
+            last: 0,
         }
+    }
+
+    /// The cycle, the head and the length in 512 byte units.
+    #[cfg(test)]
+    pub fn position(&self) -> (u32, u64, u64) {
+        (self.cycle, self.head, self.bb)
     }
 
     fn read(&self, block: u64, count: u64) -> Result<Vec<u8>> {
@@ -260,18 +290,27 @@ impl Log {
         let first = count.min(self.bb.saturating_sub(block));
         let first_len = usize::try_from(first.saturating_mul(BB as u64)).unwrap_or(len);
         let (a, b) = out.split_at_mut(first_len.min(len));
-        self.target
-            .read_at(self.start.saturating_add(block.saturating_mul(BB as u64)), a)?;
+        self.target.read_at(
+            self.start.saturating_add(block.saturating_mul(BB as u64)),
+            a,
+        )?;
         if !b.is_empty() {
             self.target.read_at(self.start, b)?;
         }
         Ok(out)
     }
 
+    /// Block `block` of a log that goes round.
+    fn wrapped(&self, block: u64) -> u64 {
+        block.checked_rem(self.bb).unwrap_or(0)
+    }
+
     fn cycle_at(&self, block: u64) -> Result<u32> {
         let mut w = [0u8; 8];
-        self.target
-            .read_at(self.start.saturating_add(block.saturating_mul(BB as u64)), &mut w)?;
+        self.target.read_at(
+            self.start.saturating_add(block.saturating_mul(BB as u64)),
+            &mut w,
+        )?;
         let first = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
         Ok(if first == MAGIC {
             u32::from_be_bytes([w[4], w[5], w[6], w[7]])
@@ -320,6 +359,7 @@ impl Log {
         self.head = head;
         let last_header = self.last_header(head)?;
         let first = self.read(last_header, 2)?;
+        self.last = be64(&first, 16)?;
         if Self::is_unmount(&first)? {
             return Ok(State::Clean);
         }
@@ -392,7 +432,12 @@ impl Log {
     /// Reads the record at `block` and feeds its operations to `txs`.
     /// Returns where the next record starts, or `None` for a record that was
     /// not completely written.
-    fn record(&self, block: u64, txs: &mut Vec<Tx>, done: &mut Vec<Vec<Region>>) -> Result<Option<u64>> {
+    fn record(
+        &self,
+        block: u64,
+        txs: &mut Vec<Tx>,
+        done: &mut Vec<Vec<Region>>,
+    ) -> Result<Option<u64>> {
         let head = self.read(block, 1)?;
         if be32(&head, 0)? != MAGIC {
             return Ok(None);
@@ -410,10 +455,12 @@ impl Log {
         if nb > 64 {
             return Err(unsupported_log());
         }
-        let mut data = self.read(block.saturating_add(1) % self.bb.max(1), nb)?;
+        let mut data = self.read(self.wrapped(block.saturating_add(1)), nb)?;
         let mut crc = Crc::new();
         let mut zeroed = head.get(..HDR_CRC_LEN).unwrap_or(&[]).to_vec();
-        zeroed.get_mut(32..36).map(|s| s.fill(0));
+        if let Some(field) = zeroed.get_mut(32..36) {
+            field.fill(0);
+        }
         crc.add(&zeroed);
         crc.add(&data);
         let want = crate::bytes::le32(&head, 32)?;
@@ -455,7 +502,7 @@ impl Log {
             }
         }
         let used_blocks = 1u64.saturating_add(nb);
-        Ok(Some(block.saturating_add(used_blocks) % self.bb.max(1)))
+        Ok(Some(self.wrapped(block.saturating_add(used_blocks))))
     }
 
     fn next_tid(&mut self) -> u32 {
@@ -471,15 +518,11 @@ impl Log {
     /// blocks swapped for the cycle.
     fn pack(&self, cycle: u32, block: u64, tail: u64, prev: u32, ops: &[Vec<u8>]) -> Vec<u8> {
         let mut data: Vec<u8> = ops.iter().flatten().copied().collect();
-        let len = data.len();
-        let mut nb = len.div_ceil(BB);
-        let mut h_len = len;
-        if self.unit > 1 {
-            let unit = usize::try_from(self.unit).unwrap_or(1);
-            nb = nb.saturating_add(1).next_multiple_of(unit).saturating_sub(1);
-            h_len = nb.saturating_mul(BB);
-        }
-        data.resize(nb.saturating_mul(BB), 0);
+        // The length is always whole blocks (the kernel's records are, and it
+        // takes the checksum over exactly that length).
+        let nb = self.data_blocks(data.len());
+        let h_len = nb.saturating_mul(BB);
+        data.resize(h_len, 0);
         let mut head = vec![0u8; BB];
         fn put(head: &mut [u8], at: usize, bytes: &[u8]) {
             if let Some(s) = head.get_mut(at..at.saturating_add(bytes.len())) {
@@ -489,15 +532,30 @@ impl Log {
         put(&mut head, 0, &MAGIC.to_be_bytes());
         put(&mut head, 4, &cycle.to_be_bytes());
         put(&mut head, 8, &2u32.to_be_bytes());
-        put(&mut head, 12, &u32::try_from(h_len).unwrap_or(u32::MAX).to_be_bytes());
+        put(
+            &mut head,
+            12,
+            &u32::try_from(h_len).unwrap_or(u32::MAX).to_be_bytes(),
+        );
         put(&mut head, 16, &self.lsn(cycle, block).to_be_bytes());
         put(&mut head, 24, &tail.to_be_bytes());
         put(&mut head, 36, &prev.to_be_bytes());
-        put(&mut head, 40, &u32::try_from(ops.len()).unwrap_or(u32::MAX).to_be_bytes());
+        put(
+            &mut head,
+            40,
+            &u32::try_from(ops.len()).unwrap_or(u32::MAX).to_be_bytes(),
+        );
         for i in 0..nb {
             let from = i.saturating_mul(BB);
-            let word: Vec<u8> = data.get(from..from.saturating_add(4)).unwrap_or(&[]).to_vec();
-            put(&mut head, 44usize.saturating_add(i.saturating_mul(4)), &word);
+            let word: Vec<u8> = data
+                .get(from..from.saturating_add(4))
+                .unwrap_or(&[])
+                .to_vec();
+            put(
+                &mut head,
+                44usize.saturating_add(i.saturating_mul(4)),
+                &word,
+            );
             if let Some(s) = data.get_mut(from..from.saturating_add(4)) {
                 s.copy_from_slice(&cycle.to_be_bytes());
             }
@@ -518,8 +576,10 @@ impl Log {
         if block.saturating_add(blocks) > self.bb {
             return Err(other("a log record past the end of the log"));
         }
-        self.target
-            .write_at(self.start.saturating_add(block.saturating_mul(BB as u64)), bytes)?;
+        self.target.write_at(
+            self.start.saturating_add(block.saturating_mul(BB as u64)),
+            bytes,
+        )?;
         Ok(blocks)
     }
 
@@ -528,17 +588,19 @@ impl Log {
         let nb = len.div_ceil(BB);
         if self.unit > 1 {
             let unit = usize::try_from(self.unit).unwrap_or(1);
-            nb.saturating_add(1).next_multiple_of(unit).saturating_sub(1)
+            nb.saturating_add(1)
+                .next_multiple_of(unit)
+                .saturating_sub(1)
         } else {
             nb
         }
     }
 
     /// Where `need` blocks go: at the head, or, when they do not fit before
-    /// the end, at the start of the log with the next cycle. The first time
-    /// round the rest of the log still holds nothing (cycle 0), which the
-    /// kernel only accepts at the start of a log that has not wrapped: so the
-    /// blocks between the head and the end are first given the cycle.
+    /// the end, at the start of the log with the next cycle. A log holds two
+    /// cycle numbers, so the blocks between the head and the end are first
+    /// given the current one: otherwise they keep the one before it (or
+    /// nothing, the first time round).
     fn reserve(&mut self, need: u64) -> Result<(u64, u32)> {
         if need > self.bb {
             return Err(Error::NoSpace {
@@ -550,9 +612,7 @@ impl Log {
         if self.head.saturating_add(need) <= self.bb {
             return Ok((self.head, self.cycle));
         }
-        if self.cycle_at(self.bb.saturating_sub(1))? == 0 {
-            self.fill(self.head, self.bb)?;
-        }
+        self.fill(self.head, self.bb)?;
         self.cycle = self
             .cycle
             .checked_add(1)
@@ -574,9 +634,11 @@ impl Log {
                 }
             }
             self.put_record(at, &buf)?;
+            // In order: a hole in the cycle numbers would move the head.
+            self.target.flush()?;
             at = at.saturating_add(n);
         }
-        self.target.flush()
+        Ok(())
     }
 
     /// Writes the transaction and makes it durable. After this the change is
@@ -618,7 +680,9 @@ impl Log {
         let mut need = self.unmount_blocks();
         for r in &records {
             let len: usize = r.iter().map(Vec::len).sum();
-            need = need.saturating_add(1).saturating_add(self.data_blocks(len) as u64);
+            need = need
+                .saturating_add(1)
+                .saturating_add(self.data_blocks(len) as u64);
         }
         let (start, cycle) = self.reserve(need)?;
         let tail = self.lsn(cycle, start);
@@ -632,7 +696,14 @@ impl Log {
             prev = u32::try_from(at).unwrap_or(u32::MAX);
         }
         self.head = block;
+        self.last = tail;
         Ok(())
+    }
+
+    /// A sequence number behind every record still to come, different after
+    /// each commit.
+    pub fn last_lsn(&self) -> u64 {
+        self.last
     }
 
     /// Writes the unmount record at the head and flushes: the log is clean.
@@ -643,6 +714,7 @@ impl Log {
         let (block, cycle) = self.reserve(self.unmount_blocks())?;
         let bytes = self.pack(cycle, block, self.lsn(cycle, block), u32::MAX, &[o]);
         self.head = block.saturating_add(self.put_record(block, &bytes)?);
+        self.last = self.lsn(cycle, block);
         self.target.flush()
     }
 }
@@ -673,7 +745,10 @@ impl Tx {
 
     fn add(&mut self, payload: &[u8]) -> Result<()> {
         if !self.header {
-            if payload.len() != 16 || l32(payload, 0)? != TRANS_MAGIC || l32(payload, 4)? != OWN_TYPE {
+            if payload.len() != 16
+                || l32(payload, 0)? != TRANS_MAGIC
+                || l32(payload, 4)? != OWN_TYPE
+            {
                 return Err(unsupported_log());
             }
             self.header = true;
@@ -706,17 +781,20 @@ impl Tx {
         let blocks = u64::from(l16(payload, 6)?);
         let daddr = l64(payload, 8)?;
         let words = l32(payload, 16)? as usize;
+        let chunks = blocks.saturating_mul(PER_BLOCK);
         if payload.len() != 20usize.saturating_add(words.saturating_mul(4))
-            || words != blocks.saturating_mul(BB as u64).div_ceil(CHUNK as u64 * 32) as usize
+            || words as u64 != chunks.div_ceil(32)
         {
             return Err(other("a log item format"));
         }
-        let chunks = blocks.saturating_mul(BB as u64) / CHUNK as u64;
         let mut runs: Vec<(u64, usize)> = Vec::new();
         let mut c = 0u64;
         while c < chunks {
             let bit = |i: u64| -> Result<bool> {
-                let w = l32(payload, 20usize.saturating_add(usize::try_from(i / 32).unwrap_or(0).saturating_mul(4)))?;
+                let w = l32(
+                    payload,
+                    20usize.saturating_add(usize::try_from(i / 32).unwrap_or(0).saturating_mul(4)),
+                )?;
                 Ok(w & (1u32 << (i % 32)) != 0)
             };
             if !bit(c)? {
@@ -759,18 +837,24 @@ impl Tx {
 
 fn l16(b: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(
-        slice(b, at, 2)?.try_into().map_err(|_| other("a log item"))?,
+        slice(b, at, 2)?
+            .try_into()
+            .map_err(|_| other("a log item"))?,
     ))
 }
 
 fn l32(b: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
-        slice(b, at, 4)?.try_into().map_err(|_| other("a log item"))?,
+        slice(b, at, 4)?
+            .try_into()
+            .map_err(|_| other("a log item"))?,
     ))
 }
 
 fn l64(b: &[u8], at: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(
-        slice(b, at, 8)?.try_into().map_err(|_| other("a log item"))?,
+        slice(b, at, 8)?
+            .try_into()
+            .map_err(|_| other("a log item"))?,
     ))
 }

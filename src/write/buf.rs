@@ -7,7 +7,7 @@
 //! A buffer keeps what was on the target as well, so the log can record
 //! exactly the ranges that changed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use atlas_fs_core::error::Result;
@@ -76,9 +76,6 @@ pub(crate) struct Buf {
 pub(crate) struct Buffers {
     target: Arc<dyn BlockTarget>,
     map: BTreeMap<u64, Buf>,
-    /// Blocks that stopped being metadata in this transaction: the log must
-    /// cancel older records of them.
-    stale: BTreeSet<u64>,
 }
 
 /// Puts the checksum of `data` in its place.
@@ -124,7 +121,6 @@ impl Buffers {
         Self {
             target,
             map: BTreeMap::new(),
-            stale: BTreeSet::new(),
         }
     }
 
@@ -171,7 +167,6 @@ impl Buffers {
 
     /// A block that becomes metadata now: what it held does not matter.
     pub fn create(&mut self, offset: u64, kind: Kind, data: Vec<u8>) {
-        self.stale.remove(&offset);
         let original = self.map.remove(&offset).and_then(|b| b.original);
         self.map.insert(
             offset,
@@ -187,7 +182,17 @@ impl Buffers {
     /// A block that stops being metadata: it is not written.
     pub fn forget(&mut self, offset: u64) {
         self.map.remove(&offset);
-        self.stale.insert(offset);
+    }
+
+    /// Drops what is cached of `len` bytes at `offset`: file data is about
+    /// to be written there past this cache, so the next use of those blocks
+    /// as metadata must read them, or log them whole.
+    pub fn forget_range(&mut self, offset: u64, len: u64) {
+        let end = offset.saturating_add(len);
+        let gone: Vec<u64> = self.map.range(offset..end).map(|(&o, _)| o).collect();
+        for o in gone {
+            self.map.remove(&o);
+        }
     }
 
     /// Writes every changed buffer in place and flushes. This is not atomic:
@@ -206,7 +211,6 @@ impl Buffers {
                 buf.original = Some(buf.data.clone());
             }
         }
-        self.stale.clear();
         if self.map.len() > KEEP {
             self.map.clear();
         }
@@ -216,20 +220,15 @@ impl Buffers {
     /// Drops every change.
     pub fn discard(&mut self) {
         self.map.clear();
-        self.stale.clear();
     }
 
     /// The changed buffers, in offset order.
+    #[cfg(test)]
     pub fn dirty(&self) -> impl Iterator<Item = (u64, &Buf)> {
         self.map
             .iter()
             .filter(|(_, b)| b.dirty)
             .map(|(&o, b)| (o, b))
-    }
-
-    /// Blocks that stopped being metadata since the last commit.
-    pub fn stale(&self) -> impl Iterator<Item = u64> + '_ {
-        self.stale.iter().copied()
     }
 }
 

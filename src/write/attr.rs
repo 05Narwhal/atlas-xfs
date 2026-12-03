@@ -568,6 +568,7 @@ impl Space {
     }
 
     /// The target of a symbolic link.
+    #[cfg(test)]
     pub fn link_target(&mut self, inode: &Inode) -> Result<Vec<u8>> {
         match &inode.data {
             Fork::Local(b) => Ok(b.clone()),

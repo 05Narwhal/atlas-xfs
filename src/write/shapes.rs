@@ -181,7 +181,6 @@ pub(crate) const OFF_MASK: u64 = (1 << 54) - 1;
 
 /// Owners that are not inodes (negative numbers on disk).
 pub(crate) const OWN_FS: u64 = u64::MAX - 2;
-pub(crate) const OWN_LOG: u64 = u64::MAX - 3;
 pub(crate) const OWN_AG: u64 = u64::MAX - 4;
 pub(crate) const OWN_INOBT: u64 = u64::MAX - 5;
 pub(crate) const OWN_INODES: u64 = u64::MAX - 6;

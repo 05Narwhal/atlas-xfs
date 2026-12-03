@@ -14,9 +14,6 @@ use super::{put16, put32, put64};
 use crate::bytes::{be16, be32, be64, slice};
 use crate::{invalid, other};
 
-/// Bytes of the header folder index blocks and attribute leaves start with.
-pub(crate) const BLKINFO: usize = 56;
-
 /// Where a block with a 56 byte header keeps its owner and position.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {

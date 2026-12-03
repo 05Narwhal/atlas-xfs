@@ -166,6 +166,8 @@ pub(super) struct Superblock {
     pub icount: u64,
     pub ifree: u64,
     pub free_blocks: u64,
+    /// The log sequence number the superblock carries (0 on version 4).
+    pub lsn: u64,
     /// The version 5 checksum did not match (always false on version 4).
     pub crc_bad: bool,
 }
@@ -352,6 +354,7 @@ impl Superblock {
             icount,
             ifree,
             free_blocks,
+            lsn: if v5 { be64(buf, 240)? } else { 0 },
             crc_bad,
         })
     }

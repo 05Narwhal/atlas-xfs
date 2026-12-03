@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The mounted writer: every operation read back and checked, and a cut at
+//! any write of each of them.
+
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use atlas_fs_core::error::{Error, Result};
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileSystem, FileSystemWrite, LinkKind, NewFile, NewTimes, NodeId,
+    NodeKind, SetTimes, Stream, Timestamp, UnixMeta,
+};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+use atlas_fs_core::testkit::ops::{self, Data, Op};
+use atlas_fs_core::testkit::{CutDevice, CutMode, cut_points};
+
+use super::mount::{WriteOptions, XfsWrite, mount_writable};
+use super::tests::{Overlay, fixture};
+
+/// default, reflink=0 and rmapbt=0, 4 KiB sectors, a short last AG.
+const FIXTURES: [&str; 4] = ["w_default", "w_plain", "w_sect4k", "w_short"];
+const MODES: [CutMode; 3] = [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector];
+const BLOCK: u64 = 4096;
+/// A date long before any test runs: dates a test set, not the clock's.
+const OLD: i64 = 1_000_000_000;
+
+fn volume(which: &str) -> Arc<Overlay> {
+    Overlay::new(fixture(which))
+}
+
+fn open(target: Arc<dyn BlockTarget>) -> XfsWrite {
+    mount_writable(target, WriteOptions::default()).expect("mount writable")
+}
+
+fn go(_: u64) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
+fn create(fs: &XfsWrite, parent: NodeId, name: &str, data: Data) -> Result<NodeId> {
+    fs.create_file(
+        parent,
+        name,
+        &mut data.reader(),
+        data.len,
+        &NewTimes::default(),
+        &mut go,
+    )
+}
+
+fn read(fs: &dyn FileSystem, node: NodeId) -> Vec<u8> {
+    let s = fs.open(node, Stream::Data).unwrap();
+    let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
+    s.read_at(0, &mut b).unwrap();
+    b
+}
+
+fn at(fs: &dyn FileSystem, path: &str) -> NodeId {
+    ops::find(fs, path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn listing(fs: &dyn FileSystem, dir: NodeId) -> Vec<(String, NodeId, NodeKind)> {
+    let mut stream = fs.read_dir(dir).unwrap();
+    let mut batch = DirBatch::default();
+    let mut out = Vec::new();
+    loop {
+        batch.clear();
+        let p = stream.next_batch(&mut batch, 128).unwrap();
+        out.extend(batch.iter().map(|e| (e.name.to_owned(), e.node, e.kind)));
+        if p == DirProgress::Done {
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            return out;
+        }
+    }
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)
+    })
+}
+
+/// Everything a user can see of the volume below `dir`, except dates the
+/// clock set.
+fn picture(fs: &XfsWrite, dir: NodeId, prefix: &str, out: &mut Vec<String>) {
+    for (name, node, kind) in listing(fs, dir) {
+        let path = format!("{prefix}/{name}");
+        let m = fs.metadata(node).unwrap();
+        let owner = m.owner.expect("an owner");
+        let mut line = format!(
+            "{path} {kind:?} {:?} {:o} {}:{}",
+            m.size, owner.mode, owner.user, owner.group
+        );
+        if kind == NodeKind::File {
+            line += &format!(" {:x}", fnv(&read(fs, node)));
+        }
+        if let Some(t) = m.modified.filter(|t| t.unix_seconds() < OLD + 100) {
+            line += &format!(" modified {}", t.unix_seconds());
+        }
+        if let Some(target) = m.link_target {
+            line += &format!(" -> {target}");
+        }
+        let mut attrs = fs.xattrs(node).unwrap();
+        attrs.sort_by(|a, b| a.name.cmp(&b.name));
+        for a in attrs {
+            let v = fs.read_xattr(node, &a.name, 1 << 17).unwrap().unwrap();
+            line += &format!(" [{}={} {:x}]", a.name, v.len(), fnv(&v));
+        }
+        out.push(line);
+        if kind == NodeKind::Directory {
+            picture(fs, node, &path, out);
+        }
+    }
+}
+
+fn pictured(fs: &XfsWrite) -> Vec<String> {
+    let mut out = Vec::new();
+    picture(fs, fs.root(), "", &mut out);
+    out
+}
+
+fn assert_clean(fs: &XfsWrite, when: &str) {
+    let report = fs.check().unwrap();
+    assert!(report.is_clean(), "{when}: {:#?}", report.problems);
+    assert!(report.checked > 0);
+}
+
+/// One of everything the writer does, checked after each step.
+fn everything(fs: &XfsWrite, name: &str) {
+    let root = fs.root();
+    let times = NewTimes::default();
+    let before = fs.info().free_bytes.unwrap();
+    let folder = fs.create_dir(root, "New Folder", &times).unwrap();
+    assert_clean(fs, &format!("{name}: folder"));
+    let sizes = [0, 1, BLOCK, 3 * BLOCK + 1, 5 << 20];
+    for (i, len) in sizes.into_iter().enumerate() {
+        let data = Data {
+            len,
+            seed: i as u64 + 3,
+        };
+        let f = create(fs, folder, &format!("file {i}"), data).unwrap();
+        assert_eq!(read(fs, f), data.bytes(), "{name}: file {i}");
+    }
+    assert_clean(fs, &format!("{name}: files"));
+    let small = Data { len: 3, seed: 1 };
+    let t = create(fs, root, "tiny.bin", small).unwrap();
+    assert!(matches!(
+        create(fs, root, "tiny.bin", small),
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        create(fs, root, "a/b", small),
+        Err(Error::InvalidName { .. })
+    ));
+    assert!(matches!(
+        create(fs, t, "inside a file", small),
+        Err(Error::NotADirectory { .. })
+    ));
+    let grown = Data {
+        len: 40 * BLOCK + 7,
+        seed: 2,
+    };
+    fs.overwrite(t, &mut grown.reader(), grown.len, &times, &mut go)
+        .unwrap();
+    assert_eq!(read(fs, t), grown.bytes());
+    fs.overwrite(t, &mut small.reader(), 3, &times, &mut go)
+        .unwrap();
+    assert_eq!(read(fs, t), small.bytes());
+    assert_clean(fs, &format!("{name}: overwritten"));
+
+    // A write that stops half way leaves nothing.
+    let big = Data {
+        len: 20 << 20,
+        seed: 11,
+    };
+    let cancelled = fs.create_file(
+        root,
+        "cancelled",
+        &mut big.reader(),
+        big.len,
+        &times,
+        &mut |done| {
+            if done > 4 << 20 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    assert!(fs.lookup(root, "cancelled").unwrap().is_none());
+    // A source that ends early is an error, and leaves nothing.
+    let mut short: &[u8] = &[1, 2, 3];
+    assert!(
+        fs.create_file(root, "short source", &mut short, 9000, &times, &mut go)
+            .is_err()
+    );
+    assert!(matches!(
+        fs.create_file(
+            root,
+            "too big",
+            &mut std::io::repeat(0),
+            u64::MAX / 2,
+            &times,
+            &mut go
+        ),
+        Err(Error::NoSpace { .. })
+    ));
+    assert_clean(fs, &format!("{name}: refused writes"));
+
+    fs.rename(t, folder, "moved.bin").unwrap();
+    assert!(fs.lookup(root, "tiny.bin").unwrap().is_none());
+    assert_eq!(fs.lookup(folder, "moved.bin").unwrap(), Some(t));
+    fs.rename(t, folder, "moved.bin").unwrap();
+    assert!(matches!(
+        fs.rename(t, folder, "file 1"),
+        Err(Error::AlreadyExists { .. })
+    ));
+    let inner = fs.create_dir(folder, "inner", &times).unwrap();
+    assert!(matches!(
+        fs.rename(folder, inner, "in itself"),
+        Err(Error::InvalidName { .. })
+    ));
+    assert!(matches!(
+        fs.rename(folder, folder, "in itself"),
+        Err(Error::InvalidName { .. })
+    ));
+    fs.rename(inner, root, "outer").unwrap();
+    assert!(fs.rename(root, folder, "no").is_err());
+    assert!(fs.remove(root).is_err());
+    assert_clean(fs, &format!("{name}: renamed"));
+
+    // Hard links, and one name of them removed.
+    fs.link(t, root, "second name").unwrap();
+    assert_eq!(fs.lookup(root, "second name").unwrap(), Some(t));
+    assert_clean(fs, &format!("{name}: linked"));
+    fs.remove_name(folder, "moved.bin").unwrap();
+    assert_eq!(read(fs, at(fs, "second name")), small.bytes());
+    assert!(fs.link(folder, root, "a folder twice").is_err());
+    let symlink = LinkKind::Symlink { directory: false };
+    let short_link = fs
+        .create_link(root, "short link", "New Folder/file 3", symlink, &times)
+        .unwrap();
+    let long = "x/".repeat(500);
+    let long_link = fs
+        .create_link(root, "long link", &long, symlink, &times)
+        .unwrap();
+    assert_eq!(
+        fs.metadata(short_link).unwrap().link_target.as_deref(),
+        Some("New Folder/file 3")
+    );
+    assert_eq!(
+        fs.metadata(long_link).unwrap().link_target.as_deref(),
+        Some(long.as_str())
+    );
+    assert_clean(fs, &format!("{name}: links"));
+
+    // Extended attributes: small, remote, replaced, removed.
+    let f = at(fs, "New Folder/file 2");
+    let large = Data {
+        len: 20_000,
+        seed: 8,
+    }
+    .bytes();
+    for (attr, value) in [
+        ("user.note", &b"hello"[..]),
+        ("trusted.mark", b"1"),
+        ("security.label", b"xyz"),
+        ("user.large", &large),
+        ("user.note", b"hello again"),
+    ] {
+        let mut from = value;
+        fs.write_xattr(f, attr, &mut from, value.len() as u64, &mut go)
+            .unwrap();
+        assert_eq!(
+            fs.read_xattr(f, attr, 1 << 17).unwrap().as_deref(),
+            Some(value),
+            "{attr}"
+        );
+    }
+    assert_eq!(fs.xattrs(f).unwrap().len(), 4);
+    assert!(
+        fs.write_xattr(f, "plain", &mut std::io::empty(), 0, &mut go)
+            .is_err()
+    );
+    assert_clean(fs, &format!("{name}: attributes"));
+    fs.remove_xattr(f, "user.large").unwrap();
+    assert!(matches!(
+        fs.remove_xattr(f, "user.large"),
+        Err(Error::NoSuchStream { .. })
+    ));
+    assert_eq!(fs.read_xattr(f, "user.large", 10).unwrap(), None);
+
+    // Mode, owner, dates.
+    fs.set_mode(f, 0o100_4751).unwrap();
+    assert_eq!(fs.metadata(f).unwrap().owner.unwrap().mode, 0o104_751);
+    fs.set_owner(f, 1234, 5678).unwrap();
+    let o = fs.metadata(f).unwrap().owner.unwrap();
+    assert_eq!((o.user, o.group, o.mode), (1234, 5678, 0o100_751));
+    let when = Timestamp::from_unix_nanos(OLD * 1_000_000_000);
+    fs.set_times(
+        f,
+        &SetTimes {
+            modified: Some(when),
+            accessed: Some(when),
+            created: Some(when),
+            changed: None,
+        },
+    )
+    .unwrap();
+    let m = fs.metadata(f).unwrap();
+    assert_eq!((m.modified, m.created), (Some(when), Some(when)));
+    // A copy's facts go in with the file.
+    let spec = NewFile {
+        len: 10,
+        unix: Some(UnixMeta {
+            mode: 0o100_600,
+            uid: 42,
+            gid: 43,
+        }),
+        times: NewTimes {
+            created: Some(when),
+            modified: Some(when),
+        },
+        ..NewFile::default()
+    };
+    let data = Data { len: 10, seed: 77 };
+    let copied = fs
+        .create_file_with(root, "copied", &mut data.reader(), &spec, &mut go)
+        .unwrap();
+    let m = fs.metadata(copied).unwrap();
+    let o = m.owner.unwrap();
+    assert_eq!((o.user, o.group, o.mode), (42, 43, 0o100_600));
+    assert_eq!(m.modified, Some(when));
+    assert_clean(fs, &format!("{name}: metadata"));
+
+    // Gone again, all of it.
+    assert!(matches!(fs.remove(folder), Err(Error::NotEmpty)));
+    for i in 0..sizes.len() {
+        fs.remove(at(fs, &format!("New Folder/file {i}"))).unwrap();
+    }
+    for path in [
+        "second name",
+        "short link",
+        "long link",
+        "copied",
+        "outer",
+        "New Folder",
+    ] {
+        fs.remove(at(fs, path)).unwrap();
+    }
+    assert!(matches!(fs.remove(folder), Err(Error::NotFound { .. })));
+    assert_clean(fs, &format!("{name}: removed"));
+    let after = fs.info().free_bytes.unwrap();
+    // All but what the folder trees and a new inode chunk keep.
+    assert!(
+        before.saturating_sub(after) < 1 << 20,
+        "{name}: {before} then {after}"
+    );
+}
+
+#[test]
+fn every_operation_reads_back_and_passes_the_check() {
+    for name in FIXTURES {
+        let target = volume(name);
+        let fs = open(target.clone());
+        assert_clean(&fs, &format!("{name}: as made"));
+        let start = pictured(&fs);
+        everything(&fs, name);
+        assert_eq!(pictured(&fs), start, "{name}");
+        let kept = Data { len: 9000, seed: 4 };
+        create(&fs, fs.root(), "kept", kept).unwrap();
+        let identity = fs.identity().unwrap();
+        fs.rename(at(&fs, "kept"), fs.root(), "kept 2").unwrap();
+        assert_ne!(fs.identity().unwrap(), identity, "{name}: identity");
+        let full = pictured(&fs);
+        fs.close().unwrap();
+        assert!(matches!(
+            create(&fs, fs.root(), "late", kept),
+            Err(Error::ReadOnly { .. })
+        ));
+        // A fresh reader sees the same, and so does a second writable mount.
+        let reader = crate::mount(target.clone()).unwrap();
+        assert_eq!(read(&reader, at(&reader, "kept 2")), kept.bytes());
+        let again = open(target.clone());
+        assert_eq!(pictured(&again), full, "{name}: mounted again");
+        // An item known by its node id alone: its parent pointer says where
+        // it is, where the volume has them.
+        let node = at(&again, "kept 2");
+        let fresh = open(target.copy());
+        match fresh.rename(node, fresh.root(), "kept 3") {
+            Ok(()) => assert_clean(&fresh, name),
+            Err(Error::Unsupported(_)) => {}
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+}
+
+/// Runs `step` on a writable mount of `device` and closes it.
+fn run(device: Arc<dyn BlockTarget>, step: &dyn Fn(&XfsWrite) -> Result<()>) -> Result<()> {
+    let fs = mount_writable(device, WriteOptions::default())?;
+    let r = step(&fs);
+    let _ = fs.close();
+    r
+}
+
+/// What is wrong with the volume `medium` was left as, after the replay a
+/// writable mount does.
+fn judge(
+    medium: &Arc<Overlay>,
+    allowed: &dyn Fn(&XfsWrite) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let copy = medium.copy();
+    let fs =
+        mount_writable(copy.clone(), WriteOptions::default()).map_err(|e| format!("mount: {e}"))?;
+    let report = fs.check().map_err(|e| format!("check: {e}"))?;
+    if !report.is_clean() {
+        return Err(format!("check: {:?}", report.problems));
+    }
+    allowed(&fs)?;
+    // The replay leaves a log with nothing to do.
+    let mut space = super::space::Space::open(copy).map_err(|e| format!("open: {e}"))?;
+    match space.recover() {
+        Ok(false) => Ok(()),
+        other => Err(format!("the log after the replay: {other:?}")),
+    }
+}
+
+/// Cuts `step` at every sampled write in every mode: the volume must come out
+/// clean, as before or as after.
+fn prove(label: &str, base: &Arc<Overlay>, step: &dyn Fn(&XfsWrite) -> Result<()>) {
+    let before = pictured(&open(base.copy()));
+    let whole = base.copy();
+    let counting = Arc::new(CutDevice::counting(whole.clone()));
+    run(counting.clone(), step).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let writes = counting.writes();
+    let after = pictured(&open(whole.copy()));
+    assert_clean(&open(whole.copy()), label);
+    let mut seen_after = false;
+    let mut failures = Vec::new();
+    for point in cut_points(writes) {
+        for mode in MODES {
+            let medium = base.copy();
+            let device = Arc::new(CutDevice::new(medium.clone(), point, mode));
+            if catch_unwind(AssertUnwindSafe(|| run(device, step))).is_err() {
+                failures.push(format!("{point} {mode:?}: a panic"));
+                continue;
+            }
+            let found = std::cell::Cell::new(false);
+            let verdict = judge(&medium, &|fs| {
+                let now = pictured(fs);
+                if now == after {
+                    found.set(true);
+                    Ok(())
+                } else if now == before {
+                    Ok(())
+                } else {
+                    Err(format!("neither before nor after: {now:#?}"))
+                }
+            });
+            seen_after |= found.get() && point < writes;
+            if let Err(e) = verdict {
+                failures.push(format!("{point} of {writes} {mode:?}: {e}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{label}: {} cuts failed:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    // Some cut falls after the commit and before the end: replay did it.
+    assert!(
+        seen_after || before == after,
+        "{label}: no replay was needed"
+    );
+}
+
+/// Takes everything below `dir` away.
+fn empty_out(fs: &XfsWrite, dir: NodeId) {
+    for (name, node, kind) in listing(fs, dir) {
+        if kind == NodeKind::Directory {
+            empty_out(fs, node);
+        }
+        fs.remove_name(dir, &name).unwrap();
+    }
+}
+
+/// Fixture `which` with nothing in it: the standard operations name their
+/// files freely.
+fn blank(which: &str) -> Arc<Overlay> {
+    let base = volume(which);
+    run(base.clone(), &|fs| {
+        empty_out(fs, fs.root());
+        assert_clean(fs, "emptied");
+        Ok(())
+    })
+    .unwrap();
+    base
+}
+
+/// The volume `base` with `setup` done, closed.
+fn prepared(base: Arc<Overlay>, setup: &dyn Fn(&XfsWrite) -> Result<()>) -> Arc<Overlay> {
+    run(base.clone(), setup).expect("setup");
+    base
+}
+
+fn standard_cuts(name: &str, op: &Op) {
+    let base = prepared(blank(name), &|fs| op.prepare(fs));
+    // The uncut run gives exactly the files asked for.
+    let fs = open(base.copy());
+    op.run(&fs).unwrap();
+    let wrong = ops::verify(&fs, &op.after(), true, &[]);
+    assert!(wrong.is_empty(), "{name} {}: {wrong:?}", op.name);
+    prove(&format!("{name} {}", op.name), &base, &|fs| op.run(fs));
+}
+
+#[test]
+fn the_standard_operations_survive_a_cut_anywhere() {
+    for name in &FIXTURES[..3] {
+        for op in ops::standard(BLOCK).into_iter().filter(|o| !o.heavy) {
+            standard_cuts(name, &op);
+        }
+    }
+}
+
+type Step = Box<dyn Fn(&XfsWrite) -> Result<()>>;
+
+#[test]
+fn the_xfs_operations_survive_a_cut_anywhere() {
+    let data = Data { len: 9000, seed: 5 };
+    let times = NewTimes::default();
+    for name in &FIXTURES[..2] {
+        let base = prepared(volume(name), &|fs| {
+            let d = fs.create_dir(fs.root(), "d", &times)?;
+            let f = create(fs, d, "f", data)?;
+            fs.write_xattr(f, "user.kept", &mut &b"v"[..], 1, &mut go)?;
+            fs.link(f, fs.root(), "other name")?;
+            Ok(())
+        });
+        let large = vec![7u8; 30_000];
+        let long = "y".repeat(900);
+        let cases: Vec<(&str, Step)> = vec![
+            (
+                "link",
+                Box::new(|fs| fs.link(at(fs, "d/f"), fs.root(), "third")),
+            ),
+            (
+                "remove-one-name",
+                Box::new(|fs| fs.remove_name(fs.root(), "other name")),
+            ),
+            (
+                "symlink",
+                Box::new(move |fs| {
+                    let kind = LinkKind::Symlink { directory: false };
+                    fs.create_link(at(fs, "d"), "s", &long, kind, &NewTimes::default())
+                        .map(drop)
+                }),
+            ),
+            (
+                "remote-attribute",
+                Box::new(move |fs| {
+                    let mut value: &[u8] = &large;
+                    fs.write_xattr(
+                        at(fs, "d/f"),
+                        "user.large",
+                        &mut value,
+                        large.len() as u64,
+                        &mut go,
+                    )
+                }),
+            ),
+            (
+                "remove-attribute",
+                Box::new(|fs| fs.remove_xattr(at(fs, "d/f"), "user.kept")),
+            ),
+            ("mode", Box::new(|fs| fs.set_mode(at(fs, "d/f"), 0o600))),
+            ("owner", Box::new(|fs| fs.set_owner(at(fs, "d/f"), 7, 8))),
+            (
+                "times",
+                Box::new(|fs| {
+                    let when = Timestamp::from_unix_nanos(OLD * 1_000_000_000);
+                    fs.set_times(
+                        at(fs, "d/f"),
+                        &SetTimes {
+                            modified: Some(when),
+                            ..SetTimes::default()
+                        },
+                    )
+                }),
+            ),
+            (
+                "move-folder",
+                Box::new(|fs| fs.rename(at(fs, "d"), fs.root(), "e")),
+            ),
+        ];
+        for (what, step) in &cases {
+            prove(&format!("{name} {what}"), &base, step.as_ref());
+        }
+    }
+}
+
+/// `create-large` and a folder of many files, which grows through every form.
+/// Run: `cargo test --release --lib heavy_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "minutes of work: run in release"]
+#[allow(clippy::print_stdout)]
+fn heavy_operations_survive_a_cut_anywhere() {
+    for name in &FIXTURES[..3] {
+        let large = ops::standard(BLOCK)
+            .into_iter()
+            .find(|o| o.name == "create-large")
+            .unwrap();
+        let from = std::time::Instant::now();
+        standard_cuts(name, &large);
+        println!("{name} create-large: {:?}", from.elapsed());
+        // The folder: each cut leaves a whole number of the creations.
+        let many = ops::many_files(1500);
+        let base = prepared(blank(name), &|fs| many.prepare(fs));
+        let whole = base.copy();
+        let counting = Arc::new(CutDevice::counting(whole.clone()));
+        run(counting.clone(), &|fs| many.run(fs)).unwrap();
+        let writes = counting.writes();
+        let fs = open(whole);
+        let wrong = ops::verify(&fs, &many.after(), true, &[]);
+        assert!(wrong.is_empty(), "{name}: {wrong:?}");
+        assert_clean(&fs, "many files");
+        let from = std::time::Instant::now();
+        for point in cut_points(writes) {
+            let mode = MODES[(point % 3) as usize];
+            let medium = base.copy();
+            let device = Arc::new(CutDevice::new(medium.clone(), point, mode));
+            let _ = run(device, &|fs| many.run(fs));
+            judge(&medium, &|fs| {
+                let n = match ops::find(fs, "many") {
+                    Ok(folder) => listing(fs, folder).len() + 1,
+                    Err(_) => 0,
+                };
+                let mut part = many.clone();
+                part.steps.truncate(n);
+                let wrong = ops::verify(fs, &part.after(), true, &[]);
+                if wrong.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("{:?}", wrong.iter().take(4).collect::<Vec<_>>()))
+                }
+            })
+            .unwrap_or_else(|e| panic!("{name} many-files cut {point} of {writes} {mode:?}: {e}"));
+        }
+        println!(
+            "{name} many-files: {writes} writes, cuts in {:?}",
+            from.elapsed()
+        );
+    }
+}
+
+/// The log used up and started again at its front, cut at every write of the
+/// operation that wraps it.
+#[test]
+#[ignore = "thousands of operations: run in release"]
+#[allow(clippy::print_stdout)]
+fn heavy_the_log_wraps_and_survives_cuts_there() {
+    for name in [FIXTURES[0], FIXTURES[2]] {
+        let base = volume(name);
+        let fs = open(base.clone());
+        let data = Data { len: 100, seed: 1 };
+        let mut count = 0u32;
+        // Twice round, so that a wrap over an older cycle is covered too.
+        for round in 0..2 {
+            let (cycle, _, _) = fs.log_position();
+            let mut snapshot;
+            loop {
+                let (_, head, size) = fs.log_position();
+                // Near the end, keep the volume as it was before each turn.
+                snapshot = (size - head < 200).then(|| base.copy());
+                let f = create(&fs, fs.root(), "turn", data).unwrap();
+                if fs.log_position().0 > cycle {
+                    break;
+                }
+                fs.remove(f).unwrap();
+                if fs.log_position().0 > cycle {
+                    snapshot = None;
+                    break;
+                }
+                count += 1;
+            }
+            println!("{name} round {round}: now {:?}", fs.log_position());
+            assert_clean(&fs, "after the wrap");
+            if let Some(snapshot) = snapshot {
+                prove(&format!("{name} wrap {round}"), &snapshot, &|fs| {
+                    create(fs, fs.root(), "turn", data).map(drop)
+                });
+                println!("{name} round {round}: the wrapping create survives every cut");
+            }
+            if let Some(f) = fs.lookup(fs.root(), "turn").unwrap() {
+                fs.remove(f).unwrap();
+            }
+        }
+        println!("{name}: {count} files made and removed");
+    }
+}
+
+#[test]
+fn hostile_volumes_are_refused_without_panicking() {
+    // A byte changed in the log either mounts or fails, and a mounted
+    // volume's check never panics.
+    let base = prepared(volume("w_default"), &|fs| {
+        create(fs, fs.root(), "f", Data { len: 5000, seed: 2 }).map(drop)
+    });
+    // A log left dirty, so that the replay reads it.
+    let step: &dyn Fn(&XfsWrite) -> Result<()> =
+        &|fs| create(fs, fs.root(), "g", Data { len: 10, seed: 3 }).map(drop);
+    let counting = Arc::new(CutDevice::counting(base.copy()));
+    run(counting.clone(), step).unwrap();
+    let dirty = base.copy();
+    // Everything up to and into the blocks written in place, not the
+    // unmount record.
+    let device = Arc::new(CutDevice::new(
+        dirty.clone(),
+        counting.writes() - 1,
+        CutMode::Fail,
+    ));
+    let _ = run(device, step);
+    let space = super::space::Space::open(dirty.copy()).unwrap();
+    let (start, len) = (space.geo.log_start, space.geo.log_bb * 512);
+    let changed: Vec<u64> = dirty
+        .changed_since(&base)
+        .into_iter()
+        .filter(|&at| at >= start && at < start + len)
+        .collect();
+    assert!(!changed.is_empty());
+    let mut tried = 0;
+    for (i, &sector) in changed.iter().enumerate() {
+        for step in [0u64, 12, 33, 40, 46, 300, 321] {
+            let medium = dirty.copy();
+            let mut piece = [0u8; 512];
+            medium.read_at(sector, &mut piece).unwrap();
+            let at = usize::try_from((step + i as u64) % 512).unwrap();
+            piece[at] ^= 0xFF;
+            medium.write_at(sector, &piece).unwrap();
+            if let Ok(fs) = mount_writable(medium, WriteOptions::default()) {
+                let _ = fs.check();
+            }
+            tried += 1;
+        }
+    }
+    assert!(tried > 20);
+    // Nodes and names that cannot be.
+    let fs = open(base);
+    let f = at(&fs, "f");
+    assert!(fs.metadata(NodeId(u64::MAX)).is_err());
+    assert!(matches!(
+        fs.remove(NodeId(u64::MAX)),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(
+        fs.set_mode(NodeId(f.0 + 40), 0),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(
+        fs.write_xattr(f, "user.", &mut std::io::empty(), 0, &mut go)
+            .is_err()
+    );
+    let mut huge: Box<dyn Read> = Box::new(std::io::repeat(1));
+    assert!(
+        fs.write_xattr(f, "user.huge", &mut huge, 1 << 30, &mut go)
+            .is_err()
+    );
+    assert_clean(&fs, "after refusals");
+}

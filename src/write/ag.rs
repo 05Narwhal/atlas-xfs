@@ -157,11 +157,6 @@ impl<'a> Ag<'a> {
         self.bufs.change(at, len, kind)
     }
 
-    /// The AGF sector.
-    pub fn agf_sector(&mut self) -> Result<&[u8]> {
-        self.header(AGF_SECTOR, Kind::Agf)
-    }
-
     /// The AGI sector, checked.
     pub fn agi_sector(&mut self) -> Result<&[u8]> {
         let (agno, len, uuid) = (self.agno, self.len, self.geo.uuid);

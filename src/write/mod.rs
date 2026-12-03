@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Writing XFS version 5. So far the space layer: the AG headers, the four
-//! space B+trees and the free list. Inodes, folders and the log come on top
-//! of it; until they do, nothing public reaches this module.
-
-// The operations that call all of this (inodes, folders, the log) are not
-// built yet, and some constants and fields are theirs.
-#![allow(dead_code)]
+//! Writing XFS version 5: the space layer (AG headers, the four space
+//! B+trees, the free list), inodes, folders and attributes, the log, and
+//! [`mount`], which is the way in.
 
 use atlas_fs_core::error::Result;
 
@@ -30,6 +26,7 @@ pub(crate) mod hash;
 pub(crate) mod ialloc;
 pub(crate) mod inode;
 pub(crate) mod log;
+pub(crate) mod mount;
 pub(crate) mod names;
 pub(crate) mod refcount;
 pub(crate) mod rmap;
@@ -38,9 +35,12 @@ pub(crate) mod space;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_names;
-#[cfg(test)]
 mod tests_log;
+#[cfg(test)]
+mod tests_mount;
+#[cfg(test)]
+mod tests_names;
+pub(crate) mod walk;
 
 fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
     at.checked_add(bytes.len())

@@ -23,6 +23,8 @@ atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
+# The release bar's test kit: crash cuts and the standard operations.
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
 # The packed test images.
 zstd = { version = "0.14", default-features = false }
 

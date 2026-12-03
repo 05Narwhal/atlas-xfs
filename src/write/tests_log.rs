@@ -34,10 +34,14 @@ fn log_an_image() {
     let mut space = Space::open(target).unwrap();
     space.recover().unwrap();
     let top = space.geo.root_ino;
-    let dir = space.create_node(top, b"x3log", S_IFDIR | 0o755, NOW).unwrap();
+    let dir = space
+        .create_node(top, b"x3log", S_IFDIR | 0o755, NOW)
+        .unwrap();
     for n in 0..5 {
         let name = format!("file{n}");
-        space.create_node(dir, name.as_bytes(), S_IFREG | 0o644, NOW).unwrap();
+        space
+            .create_node(dir, name.as_bytes(), S_IFREG | 0o644, NOW)
+            .unwrap();
     }
     space.commit_stage(stage).unwrap();
 }
@@ -57,7 +61,11 @@ fn inspect_an_image() {
         Ok(super::log::State::Dirty(txs)) => {
             println!("dirty: {} transactions", txs.len());
             for tx in &txs {
-                println!(" tx of {} regions, first at {:?}", tx.len(), tx.first().map(|r| r.offset));
+                println!(
+                    " tx of {} regions, first at {:?}",
+                    tx.len(),
+                    tx.first().map(|r| r.offset)
+                );
             }
         }
         Err(e) => println!("refused: {e}"),

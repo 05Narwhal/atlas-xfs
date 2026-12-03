@@ -28,7 +28,6 @@ pub(crate) const S_IFDIR: u16 = 0o040_000;
 pub(crate) const S_IFREG: u16 = 0o100_000;
 pub(crate) const S_IFLNK: u16 = 0o120_000;
 
-pub(crate) const FLAGS2_REFLINK: u64 = 1 << 1;
 pub(crate) const FLAGS2_BIGTIME: u64 = 1 << 3;
 pub(crate) const FLAGS2_NREXT64: u64 = 1 << 4;
 const DIFLAG_REALTIME: u16 = 1;

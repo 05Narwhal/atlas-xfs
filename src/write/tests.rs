@@ -62,6 +62,18 @@ impl Overlay {
         })
     }
 
+    /// The offsets of the 512 byte pieces that differ from those of `from`.
+    pub(super) fn changed_since(&self, from: &Self) -> Vec<u64> {
+        let theirs = from.pieces.lock().unwrap().clone();
+        self.pieces
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, piece)| theirs.get(at) != Some(piece))
+            .map(|(at, _)| at * 512)
+            .collect()
+    }
+
     pub(super) fn new(base: Arc<Sparse>) -> Arc<Self> {
         Arc::new(Self {
             base,

@@ -26,8 +26,12 @@ pub(crate) struct Report {
 
 impl Report {
     fn add(&mut self, agno: u32, what: impl std::fmt::Display) {
+        self.problem(format!("AG {agno}: {what}"));
+    }
+
+    pub fn problem(&mut self, what: String) {
         if self.problems.len() < MAX_PROBLEMS {
-            self.problems.push(format!("AG {agno}: {what}"));
+            self.problems.push(what);
         }
     }
 }

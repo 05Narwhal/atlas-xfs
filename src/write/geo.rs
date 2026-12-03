@@ -43,6 +43,9 @@ pub(crate) mod sb_at {
     pub const LOGSECTSIZE: usize = 194;
     pub const LOGSUNIT: usize = 196;
     pub const SECTSIZE: usize = 102;
+    /// The inodes of the realtime bitmap and summary, and of the quotas.
+    pub const SYSTEM_INODES: [usize; 5] = [64, 72, 160, 168, 232];
+    pub const LSN: usize = 240;
     pub const ICOUNT: usize = 128;
     pub const IFREE: usize = 136;
     pub const FDBLOCKS: usize = 144;

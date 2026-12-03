@@ -57,6 +57,7 @@ impl Busy {
     }
 
     /// True when `block` is busy.
+    #[cfg(test)]
     pub fn contains(&self, agno: u32, block: u32) -> bool {
         self.runs
             .range(..=(agno, block))

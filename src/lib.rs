@@ -84,6 +84,8 @@ mod inode;
 mod sb;
 mod write;
 
+pub use write::mount::{WriteOptions, XfsWrite, mount_writable};
+
 // Seed inputs for the fuzz targets; `volumes()` is shared with Disk Atlas, which adds the probe heads.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -213,7 +215,9 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Xfs> {
     info.free_bytes = Some(free.saturating_mul(sb.geo.block_size));
     let mut change = [0u8; 16];
     change[..8].copy_from_slice(&sb.free_blocks.to_be_bytes());
-    change[8..].copy_from_slice(&sb.icount.saturating_sub(sb.ifree).to_be_bytes());
+    let used = sb.icount.saturating_sub(sb.ifree);
+    // The sequence number moves with changes that move no count, a rename.
+    change[8..].copy_from_slice(&(used ^ sb.lsn.rotate_left(24)).to_be_bytes());
     Ok(Xfs {
         inner: Arc::new(inner),
         info,

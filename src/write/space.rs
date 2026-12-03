@@ -6,6 +6,8 @@
 //! Changes stay in memory until [`Space::write_back`]. A call that fails may
 //! have changed some buffers: [`Space::discard`] then, never write them.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
@@ -15,10 +17,12 @@ use super::ag::{Ag, agf, agi};
 use super::alloc::Want;
 use super::buf::{Buffers, Kind};
 use super::busy::Busy;
-use super::log::{Log, State};
 use super::geo::{Geo, sb_at};
+use super::log::{Log, Region, State};
 use super::put64;
-use super::shapes::{Map, REFC_COW};
+use super::shapes::Map;
+#[cfg(test)]
+use super::shapes::REFC_COW;
 use crate::{invalid, other};
 
 /// Blocks kept free in each AG for its trees to grow into. At mount the kernel
@@ -31,6 +35,50 @@ pub(crate) fn reserve(ag_len: u32, data: bool) -> u32 {
     } else {
         (ag_len / 48).max(32)
     }
+}
+
+/// Sectors one replay may touch: far past what one transaction of a 2 GiB
+/// log's worth of metadata would name.
+const MAX_REPLAY_SECTORS: usize = 1 << 19;
+
+/// Writes the pieces a log holds, in order, as whole sectors.
+fn apply(target: &dyn BlockTarget, regions: impl Iterator<Item = Region>) -> Result<()> {
+    let unit = u64::from(target.sector_size().max(512));
+    let size = usize::try_from(unit).map_err(|_| invalid("sector size", unit))?;
+    let mut sectors: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for region in regions {
+        let mut done = 0usize;
+        while done < region.data.len() {
+            let at = region.offset.saturating_add(done as u64);
+            let into = usize::try_from(at.checked_rem(unit).unwrap_or(0))
+                .map_err(|_| invalid("log item block", at))?;
+            let base = at.saturating_sub(into as u64);
+            let take = size
+                .saturating_sub(into)
+                .min(region.data.len().saturating_sub(done));
+            if sectors.len() >= MAX_REPLAY_SECTORS && !sectors.contains_key(&base) {
+                return Err(other("a log with too much to replay"));
+            }
+            let sector = match sectors.entry(base) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    let mut now = vec![0u8; size];
+                    target.read_at(base, &mut now)?;
+                    slot.insert(now)
+                }
+            };
+            sector
+                .get_mut(into..into.saturating_add(take))
+                .zip(region.data.get(done..done.saturating_add(take)))
+                .map(|(to, from)| to.copy_from_slice(from))
+                .ok_or_else(|| other("a log region"))?;
+            done = done.saturating_add(take);
+        }
+    }
+    for (at, sector) in sectors {
+        target.write_at(at, &sector)?;
+    }
+    Ok(())
 }
 
 /// An allocation request.
@@ -84,11 +132,7 @@ impl Space {
             State::Clean => Ok(false),
             State::Dirty(txs) => {
                 let target = Arc::clone(self.bufs.target());
-                for tx in txs {
-                    for region in tx {
-                        target.write_at(region.offset, &region.data)?;
-                    }
-                }
+                apply(&*target, txs.into_iter().flatten())?;
                 target.flush()?;
                 self.log.mark_clean()?;
                 Ok(true)
@@ -193,7 +237,9 @@ impl Space {
     }
 
     /// Gives `owner` another reference to file data that is already in use
-    /// (a reflink copy).
+    /// (a reflink copy). No operation of the writer shares blocks yet; the
+    /// tests do, to prove that freeing shared data keeps it.
+    #[cfg(test)]
     pub fn share(&mut self, fsb: u64, len: u32, owner: u64, offset: u64) -> Result<()> {
         if !self.geo.reflink {
             return Err(Error::unsupported("this volume cannot share blocks"));
@@ -228,6 +274,7 @@ impl Space {
 
     /// The parts of `fsb..fsb + len` that more than one file uses: they must
     /// be copied before they are written.
+    #[cfg(test)]
     pub fn shared(&mut self, fsb: u64, len: u32) -> Result<Vec<(u64, u32)>> {
         let (agno, start) = self.run(fsb, len)?;
         if !self.geo.reflink {
@@ -293,7 +340,11 @@ impl Space {
     pub fn sync_super(&mut self) -> Result<()> {
         let total = self.free_blocks()?;
         let (inodes, free) = self.inode_counts()?;
+        // Behind the transaction that carries it, so a replay never skips
+        // it; it makes the volume's change identity move.
+        let lsn = self.log.last_lsn();
         let sector = self.super_sector()?;
+        put64(sector, sb_at::LSN, lsn)?;
         put64(sector, sb_at::FDBLOCKS, total)?;
         put64(sector, sb_at::ICOUNT, inodes)?;
         put64(sector, sb_at::IFREE, free)
@@ -310,8 +361,9 @@ impl Space {
         Ok((all, free))
     }
 
-    /// Writes the changes in place. Not atomic: for tests and until the log
-    /// commit replaces it.
+    /// Writes the changes in place, without the log: for the tests of the
+    /// layers under it.
+    #[cfg(test)]
     pub fn write_back(&mut self) -> Result<()> {
         self.bufs.write_back()?;
         self.busy.clear();

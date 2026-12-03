@@ -12,7 +12,9 @@ use atlas_fs_core::error::Result;
 
 use super::ag::Ag;
 use super::shapes::{Map, OFF_FLAGS, OFF_MASK, Rmap, Shape};
-use crate::{invalid, other};
+use crate::invalid;
+#[cfg(test)]
+use crate::other;
 
 /// True when `b` continues `a`, so that they are one record.
 fn joins(a: &Map, b: &Map) -> bool {
@@ -107,6 +109,7 @@ impl Ag<'_> {
 
     /// True when every block of `start..start + count` belongs to some
     /// file's data.
+    #[cfg(test)]
     pub fn rmap_covers_data(&mut self, start: u32, count: u32) -> Result<bool> {
         let end = start
             .checked_add(count)
