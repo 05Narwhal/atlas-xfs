@@ -24,6 +24,8 @@ make() { # name, mkfs options...
 make w_default
 make w_plain -m rmapbt=0,reflink=0
 make w_sect4k -s size=4096
+# w_short: the last AG is shorter than the others, as on most real partitions.
+make w_short -d agsize=21000b
 # w_churn: churned until AG 0's free list wraps (flfirst > fllast) and its trees have two levels.
 img=$work/w_churn.img
 truncate -s 300m "$img"

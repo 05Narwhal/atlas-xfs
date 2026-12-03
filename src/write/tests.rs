@@ -21,17 +21,18 @@ use super::space::{Request, Space};
 use crate::bytes::be16;
 use crate::test_image::{Sparse, load, load_packed};
 
-const WRITABLE: [&str; 6] = [
+const WRITABLE: [&str; 7] = [
     "w_default",
     "w_plain",
     "w_sect4k",
     "w_churn",
     "w_repaired",
     "w_forks",
+    "w_short",
 ];
 
 fn fixture(name: &str) -> Arc<Sparse> {
-    static CACHE: [OnceLock<Arc<Sparse>>; 6] = [const { OnceLock::new() }; 6];
+    static CACHE: [OnceLock<Arc<Sparse>>; 7] = [const { OnceLock::new() }; 7];
     let index = WRITABLE.iter().position(|n| *n == name).expect("a fixture");
     CACHE[index]
         .get_or_init(|| match index {
@@ -40,7 +41,8 @@ fn fixture(name: &str) -> Arc<Sparse> {
             2 => load_packed(include_bytes!("../fixtures/w_sect4k.pack.zst")),
             3 => load_packed(include_bytes!("../fixtures/w_churn.pack.zst")),
             4 => load_packed(include_bytes!("../fixtures/w_repaired.pack.zst")),
-            _ => load_packed(include_bytes!("../fixtures/w_forks.pack.zst")),
+            5 => load_packed(include_bytes!("../fixtures/w_forks.pack.zst")),
+            _ => load_packed(include_bytes!("../fixtures/w_short.pack.zst")),
         })
         .clone()
 }
@@ -201,6 +203,12 @@ fn owner_base(space: &Space) -> u64 {
 /// random, then frees everything. With `hold` it stops after the fragmenting
 /// and sharing and leaves it all in place.
 fn stress(space: &mut Space, seed: u64, singles: usize, churn: usize, hold: bool) {
+    stress_in(space, 0, seed, singles, churn, hold);
+}
+
+/// [`stress`], with the fragmenting begun at the front of AG `home`.
+fn stress_in(space: &mut Space, home: u32, seed: u64, singles: usize, churn: usize, hold: bool) {
+    let front = space.geo.fsblock(home, space.geo.header_blocks);
     let mut rng = Rng(seed);
     let mut held: Vec<Held> = Vec::new();
     let mut next_owner = owner_base(space);
@@ -209,7 +217,7 @@ fn stress(space: &mut Space, seed: u64, singles: usize, churn: usize, hold: bool
     let reflink = space.geo.reflink;
     let mut deepest = [0u32; 4];
     let note = |space: &mut Space, deepest: &mut [u32; 4]| {
-        let mut ag = space.ag(0).unwrap();
+        let mut ag = space.ag(home).unwrap();
         for (i, field) in [
             agf::BNO_LEVEL,
             agf::CNT_LEVEL,
@@ -229,13 +237,15 @@ fn stress(space: &mut Space, seed: u64, singles: usize, churn: usize, hold: bool
         let offset = if i % 3 == 1 { OFF_UNWRITTEN } else { 0 };
         let (fsb, len) = space
             .allocate(Request {
-                hint: held.last().map(|h| h.fsb + 1),
+                hint: Some(held.last().map_or(front, |h| h.fsb + 1)),
                 min: 1,
                 max: 1,
                 owner: next_owner,
                 offset,
             })
             .unwrap();
+        // It stays where it was sent.
+        assert_eq!(space.geo.split(fsb).unwrap().0, home);
         held.push(Held {
             fsb,
             len,
@@ -778,25 +788,35 @@ fn damaged_space_structures_fail_without_panicking() {
 /// The outside check: run on a copy of an image file, then `xfs_repair -n`
 /// and a kernel mount.
 /// `XFS_STRESS_IMAGE=<image> cargo test --release -- --ignored stress_an_image`
+/// With `XFS_STRESS_LAST_AG` the work is in the last AG, which may be short.
 #[test]
 #[ignore = "writes the image named by XFS_STRESS_IMAGE"]
 fn stress_an_image() {
     let path = std::env::var("XFS_STRESS_IMAGE").expect("XFS_STRESS_IMAGE");
     let mut space = Space::open(Arc::new(FileTarget::open(path.as_ref()).unwrap())).unwrap();
     assert_clean(&mut space, true, "before");
+    let home = if std::env::var_os("XFS_STRESS_LAST_AG").is_some() {
+        space.geo.ag_count - 1
+    } else {
+        0
+    };
     if std::env::var_os("XFS_STRESS_HOLD").is_some() {
         // Tall trees stay on the image. Their owners are no inodes, so the
         // outside checker complains about those and nothing else.
-        stress(&mut space, 0x2545_F491_4F6C_DD1D, 3000, 0, true);
+        stress_in(&mut space, home, 0x2545_F491_4F6C_DD1D, 3000, 0, true);
         return;
     }
     for seed in 1..=3u64 {
-        stress(
-            &mut space,
-            seed.wrapping_mul(0x2545_F491_4F6C_DD1D),
-            3000,
-            4000,
-            false,
-        );
+        let seed = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        stress_in(&mut space, home, seed, 3000, 4000, false);
     }
+}
+
+/// The last AG of a volume is often shorter than the others.
+#[test]
+fn a_short_last_ag_is_its_own_size() {
+    let mut space = open("w_short");
+    let last = space.geo.ag_count - 1;
+    assert!(space.geo.ag_len(last).unwrap() < space.geo.ag_blocks);
+    stress_in(&mut space, last, 0x7777_1111_3333_5555, 1600, 1000, false);
 }
