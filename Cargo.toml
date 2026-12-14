@@ -18,13 +18,13 @@ authors = ["Julian A. Loy"]
 test-util = ["dep:zstd"]
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 # The packed test images (`test-util` only).
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 # The release bar's test kit: crash cuts and the standard operations.
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
 # The packed test images.
 zstd = { version = "0.14", default-features = false }
 
