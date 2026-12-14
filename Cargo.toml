@@ -1,9 +1,9 @@
 [package]
 name = "atlas-xfs"
-version = "26.1.0-a"
+version = "26.1.1-a"
 edition = "2024"
 rust-version = "1.88"
-license = "GPL-3.0-or-later"
+license = "MPL-2.0"
 description = "Read XFS volumes, versions 4 and 5, and write version 5 through its own log: no driver, no mount."
 repository = "https://github.com/05Narwhal/atlas-xfs"
 documentation = "https://disk-atlas.julianloy.com/docs"
@@ -18,13 +18,13 @@ authors = ["Julian A. Loy"]
 test-util = ["dep:zstd"]
 
 [dependencies]
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
 # The packed test images (`test-util` only).
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 # The release bar's test kit: crash cuts and the standard operations.
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core", features = ["testkit"] }
 # The packed test images.
 zstd = { version = "0.14", default-features = false }
 
