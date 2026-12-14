@@ -2,7 +2,7 @@
 
 ## 26.1.1-a
 
-- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
+- Licence: MPL-2.0. The releases up to 26.0.x were published under MIT OR Apache-2.0 and keep that licence; the version moves to 26.1.1-a so the new licence is on crates.io.
 - Writing XFS version 5 (`mount_writable`): files, folders, hard and symbolic links, extended attributes, mode, owner and times, each operation one logged transaction.
 - The volume identity changes with every write, renames included.
 
