@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Inode allocation: the inode B+tree of each AG, the free inode B+tree, and

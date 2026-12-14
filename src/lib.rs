@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
 //! XFS: versions 4 and 5 (with checksums), shortform, block, leaf and node
