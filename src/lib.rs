@@ -667,3 +667,6 @@ impl FileSystem for Xfs {
         Some(self.identity)
     }
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

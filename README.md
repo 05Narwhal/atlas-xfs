@@ -137,3 +137,34 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:xfs -->
+**XFS** (filesystem)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | generated images (`release:XFS`) | - |
+| Read data | generated images (`release:XFS`) | - |
+| Journal | not supported: mount() does not replay the log; a volume that was not unmounted cleanly may show the state before its last changes | generated images (`release:XFS`): every operation is one logged transaction; the writer replays what it logged itself |
+| Extended attributes | not supported: extended attributes are not read by the read-only mount | generated images (`release:XFS`) |
+| ACLs | n/a: POSIX ACLs are extended attributes | n/a |
+| Compression | n/a | n/a |
+| Encryption | not supported | - |
+| Create | - | generated images (`release:XFS`): xfs_repair -n and the kernel mount |
+| Rename and move | - | generated images (`release:XFS`) |
+| Remove | - | generated images (`release:XFS`) |
+| Overwrite | - | generated images (`release:XFS`) |
+| Hard links | - | generated images (`release:XFS`) |
+| Symbolic links | - | generated images (`release:XFS`) |
+| Times, mode, owner | - | generated images (`release:XFS`) |
+| Check | - | generated images (`release:XFS`) |
+| Crash safety | - | generated images (`release:XFS`): 144 kernel-replayed cut images |
+| Verify after write | - | not supported: built in Y5 A2 |
+| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+
+Limits and unsupported features:
+
+- Writing opens version 5 volumes without quotas, a realtime section or an external log; the others stay read-only.
+- Realtime files, the free-space map and the metadata directory feature of the newest kernels are not supported.
+<!-- /capabilities:xfs -->

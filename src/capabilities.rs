@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 Julian A. Loy.
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//! What this crate can do, as data (Y5 A1). The README table is generated from it;
+//! `tests/capabilities.rs` fails when the two drift apart.
+
+use atlas_fs_core::capability::{Capabilities, Cell, Feature as F, Kind, Level as L};
+
+const XFS_READ: &[Cell] = &[
+        Cell::new(F::Browse, L::GeneratedImages).proof("release:XFS"),
+        Cell::new(F::ReadData, L::GeneratedImages).proof("release:XFS"),
+        Cell::new(F::Journal, L::NotSupported).note("mount() does not replay the log; a volume that was not unmounted cleanly may show the state before its last changes"),
+        Cell::new(F::Xattrs, L::NotSupported).note("extended attributes are not read by the read-only mount"),
+        Cell::new(F::Acls, L::NotApplicable).note("POSIX ACLs are extended attributes"),
+        Cell::new(F::Compression, L::NotApplicable),
+        Cell::new(F::Encryption, L::NotSupported),
+];
+
+const XFS_WRITE: &[Cell] = &[
+    Cell::new(F::Create, L::GeneratedImages)
+        .proof("release:XFS")
+        .note("xfs_repair -n and the kernel mount"),
+    Cell::new(F::Rename, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Remove, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Overwrite, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::HardLinks, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::SymLinks, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Xattrs, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Metadata, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Journal, L::GeneratedImages)
+        .proof("release:XFS")
+        .note(
+            "every operation is one logged transaction; the writer replays what it logged itself",
+        ),
+    Cell::new(F::Check, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::CrashSafety, L::GeneratedImages)
+        .proof("release:XFS")
+        .note("144 kernel-replayed cut images"),
+    Cell::new(F::VerifyAfterWrite, L::NotSupported).note("built in Y5 A2"),
+    Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
+];
+
+/// What this crate reads and writes, per feature, and how each is known.
+pub const CAPABILITIES: &[Capabilities] = &[
+    Capabilities::new("xfs", "XFS", Kind::Filesystem, XFS_READ, XFS_WRITE)
+        .crate_name("atlas-xfs")
+        .limits(&[
+        "Writing opens version 5 volumes without quotas, a realtime section or an external log; the others stay read-only.",
+        "Realtime files, the free-space map and the metadata directory feature of the newest kernels are not supported.",
+        ]),
+];
