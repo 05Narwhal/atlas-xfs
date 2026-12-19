@@ -150,7 +150,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Extended attributes | not supported: extended attributes are not read by the read-only mount | generated images (`release:XFS`) |
 | ACLs | n/a: POSIX ACLs are extended attributes | n/a |
 | Compression | n/a | n/a |
-| Encryption | not supported | - |
+| Encryption | n/a: XFS has no encryption feature; an encrypted volume is a layer below it (LUKS) | n/a |
 | Create | - | generated images (`release:XFS`): xfs_repair -n and the kernel mount |
 | Rename and move | - | generated images (`release:XFS`) |
 | Remove | - | generated images (`release:XFS`) |

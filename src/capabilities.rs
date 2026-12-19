@@ -14,7 +14,7 @@ const XFS_READ: &[Cell] = &[
         Cell::new(F::Xattrs, L::NotSupported).note("extended attributes are not read by the read-only mount"),
         Cell::new(F::Acls, L::NotApplicable).note("POSIX ACLs are extended attributes"),
         Cell::new(F::Compression, L::NotApplicable),
-        Cell::new(F::Encryption, L::NotSupported),
+        Cell::new(F::Encryption, L::NotApplicable).note("XFS has no encryption feature; an encrypted volume is a layer below it (LUKS)"),
 ];
 
 const XFS_WRITE: &[Cell] = &[
