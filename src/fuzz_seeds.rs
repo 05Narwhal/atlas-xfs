@@ -38,6 +38,86 @@ pub fn log_range(superblock: &[u8]) -> Option<(u64, u64)> {
     Some((geo.log_start, geo.log_bb.checked_mul(512)?))
 }
 
+/// A volume to damage the log of.
+pub struct LogBase {
+    /// What the seed file is called.
+    pub name: &'static str,
+    volume: std::sync::Arc<super::test_image::Sparse>,
+    changes: super::test_image::Pieces,
+    /// The byte offset of the log.
+    pub log_at: u64,
+    /// The length of the log in bytes.
+    pub log_len: u64,
+}
+
+impl LogBase {
+    /// The volume with its log as it is, or all zeros when `blank`.
+    pub fn overlay(&self, blank: bool) -> std::sync::Arc<super::test_image::Overlay> {
+        let range = if blank {
+            self.log_at..self.log_at + self.log_len
+        } else {
+            0..0
+        };
+        super::test_image::Overlay::new(self.volume.clone(), self.changes.clone(), range)
+    }
+}
+
+/// The volumes whose log the `xfs_log` target damages: the log the kernel
+/// wrote and never closed (`l_dirty`), and two writable volumes with an
+/// unclosed log of this crate's own (512 byte and 4 KiB sectors).
+pub fn log_bases() -> [LogBase; 3] {
+    use super::test_image::{Overlay, Pieces, load_packed};
+    use super::write::inode::{S_IFDIR, S_IFREG, Time};
+    use super::write::space::Space;
+    use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+
+    let base = |name, volume: std::sync::Arc<super::test_image::Sparse>, changes| {
+        // A whole block: the geometry is checked against more than a sector.
+        let mut head = [0u8; 4096];
+        volume.read_at(0, &mut head).expect("the superblock");
+        let (log_at, log_len) = log_range(&head).expect("a log");
+        LogBase {
+            name,
+            volume,
+            changes,
+            log_at,
+            log_len,
+        }
+    };
+    let own = |volume: std::sync::Arc<super::test_image::Sparse>| {
+        let overlay = Overlay::new(volume, Pieces::new(), 0..0);
+        let target: std::sync::Arc<dyn BlockTarget> = overlay.clone();
+        let now = Time {
+            sec: 1_700_000_000,
+            nsec: 5,
+        };
+        let mut space = Space::open(target).expect("open");
+        space.recover().expect("a clean log");
+        let top = space.geo.root_ino;
+        let dir = space
+            .create_node(top, b"logged", S_IFDIR | 0o755, now)
+            .expect("a folder");
+        for n in 0..5 {
+            space
+                .create_node(dir, format!("file{n}").as_bytes(), S_IFREG | 0o644, now)
+                .expect("a file");
+        }
+        space.commit_stage(1).expect("a logged transaction");
+        overlay.pieces()
+    };
+    let [first, _, sector4k] = writable_volumes();
+    let (first_changes, sector4k_changes) = (own(first.clone()), own(sector4k.clone()));
+    [
+        base(
+            "kernel",
+            load_packed(include_bytes!("fixtures/l_dirty.pack.zst")),
+            Pieces::new(),
+        ),
+        base("own", first, first_changes),
+        base("own-4k", sector4k, sector4k_changes),
+    ]
+}
+
 fn seal_at(piece: &mut [u8], at: usize) {
     if let Some(crc) = crate::crc::crc32c_zeroed(piece, at)
         && let Some(field) = piece.get_mut(at..at.saturating_add(4))
@@ -113,10 +193,10 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use atlas_fs_core::fs::FileSystem;
-    use atlas_fs_core::io::block::MemSource;
+    use atlas_fs_core::fs::{FileSystem, JournalState};
+    use atlas_fs_core::io::block::{BlockSource, MemSource};
 
-    use super::{MAX_SEED, volumes};
+    use super::{LogBase, MAX_SEED, log_bases, volumes};
 
     /// Writes the seeds into `$ATLAS_FUZZ_SEEDS/xfs_mount`, with an `xfs-`
     /// prefix so other seeds in that folder stay. Run it with
@@ -131,6 +211,66 @@ mod tests {
         fs::create_dir_all(&mount_dir).expect("create seed directory");
         for (name, image) in volumes() {
             fs::write(mount_dir.join(name), &image).expect("write mount seed");
+        }
+        // The log of each base as `xfs_log` reads it: a byte of flags that
+        // picks the base, then the log up to its head.
+        let log_dir = Path::new(&root).join("xfs_log");
+        fs::create_dir_all(&log_dir).expect("create seed directory");
+        for (index, base) in log_bases().iter().enumerate() {
+            let seed = log_seed(index, base);
+            fs::write(log_dir.join(base.name), seed).expect("write log seed");
+        }
+    }
+
+    fn log_seed(index: usize, base: &LogBase) -> Vec<u8> {
+        let mut log = vec![0u8; (MAX_SEED - 1).min(base.log_len as usize)];
+        base.overlay(false)
+            .read_at(base.log_at, &mut log)
+            .expect("the log");
+        // Every written sector starts with its cycle number, or with the
+        // header magic and then the number: the head is the first of cycle
+        // zero. What the kernel leaves behind it (empty headers of cycle
+        // zero) stays on the base.
+        let head = log
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .position(|s| {
+                let cycle = if s.starts_with(&[0xFE, 0xED, 0xBA, 0xBE]) {
+                    &s[4..8]
+                } else {
+                    &s[..4]
+                };
+                cycle == [0; 4]
+            })
+            .expect("a head");
+        log.truncate(head * 512);
+        let mut seed = vec![index as u8];
+        seed.extend_from_slice(&log);
+        seed
+    }
+
+    /// Every base has a log its seed holds whole, and the reader reports what
+    /// the seeds are meant to start from: the kernel's as not replayed, this
+    /// crate's own as replayed.
+    #[test]
+    fn log_seeds_are_whole_and_dirty() {
+        for (index, base) in log_bases().iter().enumerate() {
+            let seed = log_seed(index, base);
+            assert!(
+                seed.len() > 512 && seed.len() < MAX_SEED,
+                "{}: {}",
+                base.name,
+                seed.len()
+            );
+            let volume = crate::mount(base.overlay(false)).expect("mounts");
+            let journal = volume.info().journal.clone();
+            let as_expected = if index == 0 {
+                matches!(journal, Some(JournalState::NotReplayed { .. }))
+            } else {
+                matches!(journal, Some(JournalState::Replayed { .. }))
+            };
+            assert!(as_expected, "{}: {journal:?}", base.name);
         }
     }
 

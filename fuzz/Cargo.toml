@@ -28,6 +28,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "xfs_log"
+path = "fuzz_targets/xfs_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "xfs_mount"
 path = "fuzz_targets/xfs_mount.rs"
 test = false

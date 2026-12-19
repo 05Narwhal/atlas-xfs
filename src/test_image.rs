@@ -8,10 +8,12 @@
 //! `pack.py` keeps the non-zero runs and zstd compresses the result. Loading
 //! one gives a [`Sparse`] source that answers zeros for the gaps.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use atlas_fs_core::error::Result;
-use atlas_fs_core::io::block::{BlockSource, check_range};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 
 /// Modification time of everything the fixtures hold, in Unix seconds.
 pub const MTIME: i64 = 1_700_000_000;
@@ -86,6 +88,87 @@ impl BlockSource for Sparse {
             buf[(from - offset) as usize..(to - offset) as usize]
                 .copy_from_slice(&bytes[(from - *o) as usize..(to - *o) as usize]);
         }
+        Ok(())
+    }
+}
+
+/// Changes to an image, by 512 byte piece.
+pub type Pieces = BTreeMap<u64, [u8; 512]>;
+
+/// An image with its changes kept beside it: a volume to write to in memory.
+pub struct Overlay {
+    base: Arc<Sparse>,
+    pieces: Mutex<Pieces>,
+    /// A range of the base that reads as zeros.
+    blank: Range<u64>,
+}
+
+impl Overlay {
+    /// `base` with `pieces` over it. `blank` is a range that reads as zeros,
+    /// whatever the base or the pieces hold there (empty for none).
+    pub fn new(base: Arc<Sparse>, mut pieces: Pieces, blank: Range<u64>) -> Arc<Self> {
+        pieces.retain(|&at, _| !blank.contains(&(at * 512)));
+        Arc::new(Self {
+            base,
+            pieces: Mutex::new(pieces),
+            blank,
+        })
+    }
+
+    /// The changes made so far.
+    pub fn pieces(&self) -> Pieces {
+        self.pieces.lock().unwrap().clone()
+    }
+}
+
+impl BlockSource for Overlay {
+    fn len(&self) -> u64 {
+        self.base.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.len())?;
+        self.base.read_at(offset, buf)?;
+        let end = offset + buf.len() as u64;
+        let from = self.blank.start.max(offset);
+        let to = self.blank.end.min(end);
+        if from < to {
+            buf[(from - offset) as usize..(to - offset) as usize].fill(0);
+        }
+        let pieces = self.pieces.lock().unwrap();
+        for (&at, piece) in pieces.range(offset / 512..end.div_ceil(512)) {
+            let start = at * 512;
+            let from = start.max(offset);
+            let to = (start + 512).min(end);
+            buf[(from - offset) as usize..(to - offset) as usize]
+                .copy_from_slice(&piece[(from - start) as usize..(to - start) as usize]);
+        }
+        Ok(())
+    }
+}
+
+impl BlockTarget for Overlay {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.len())?;
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let within = (at % 512) as usize;
+            let n = (512 - within).min(buf.len() - done);
+            let mut piece = [0u8; 512];
+            self.read_at(at - within as u64, &mut piece)?;
+            piece[within..within + n].copy_from_slice(&buf[done..done + n]);
+            self.pieces.lock().unwrap().insert(at / 512, piece);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
         Ok(())
     }
 }

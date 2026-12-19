@@ -306,10 +306,10 @@ impl Space {
         Ok(out)
     }
 
-    /// [`Space::commit`] stopped after a stage, for the tests that leave a
-    /// log behind: 1 after the log transaction, 2 after the blocks are in
-    /// place, 3 complete.
-    #[cfg(test)]
+    /// [`Space::commit`] stopped after a stage, for the tests and fuzz seeds
+    /// that leave a log behind: 1 after the log transaction, 2 after the blocks
+    /// are in place, 3 complete.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn commit_stage(&mut self, stage: u8) -> Result<()> {
         self.bufs.target().flush()?;
         let items = self.bufs.log_items()?;
