@@ -33,4 +33,22 @@ cp --sparse=always "$img" "$out/l_dirty.img"
 xfs_logprint -t "$img" > "$out/l_dirty.logprint.txt" 2>&1 || true
 python3 -I "$here/pack.py" "$img" "$work/l_dirty.pack" --keep-log
 zstd -19 -q -f "$work/l_dirty.pack" -o "$here/l_dirty.pack.zst"
+# l_clean_*: logs closed the way a real unmount closes them, which the other fixtures never hold (pack.py zeroes
+# their log): the reader must call every one of them clean.
+clean() { # name, mkfs options...
+    name=$1; shift
+    truncate -s 300m "$work/$name.img"
+    mkfs.xfs -f -q -L atlas "$@" "$work/$name.img"
+    mount -o loop "$work/$name.img" "$mnt"
+    mkdir "$mnt/d"
+    echo hello > "$mnt/d/f.txt"
+    umount "$mnt"
+    python3 -I "$here/pack.py" "$work/$name.img" "$work/$name.pack" --keep-log
+    zstd -19 -q -f "$work/$name.pack" -o "$here/$name.pack.zst"
+}
+clean l_clean5
+clean l_clean5_su -l su=32k
+clean l_clean5_4k -s size=4096
+clean l_clean4 -m crc=0
+clean l_clean4_512 -m crc=0 -b size=512
 rm -rf "$work"

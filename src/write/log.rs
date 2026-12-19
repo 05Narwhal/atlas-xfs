@@ -438,11 +438,32 @@ impl Log {
                 return Err(unsupported_log());
             }
             let Some(next) = self.record(block, &mut txs, &mut done)? else {
-                break;
+                // A record that fails is a cut write only where it reaches
+                // the head. Before it, the log is damaged.
+                if self.reaches_head(block, head)? {
+                    break;
+                }
+                return Err(unsupported_log());
             };
             block = next;
         }
         Ok(State::Dirty(done))
+    }
+
+    /// Whether the record whose header is at `block` runs to the head of the
+    /// log or past it: the last one, which a cut can leave half written.
+    fn reaches_head(&self, block: u64, head: u64) -> Result<bool> {
+        let header = self.read(block, 1)?;
+        if be32(&header, 0)? != MAGIC {
+            return Ok(false);
+        }
+        let blocks = u64::from(be32(&header, 12)?.min(MAX_RECORD)).div_ceil(BB as u64);
+        let to_head = head
+            .saturating_add(self.bb)
+            .saturating_sub(block)
+            .checked_rem(self.bb)
+            .unwrap_or(0);
+        Ok(blocks.saturating_add(1) >= to_head)
     }
 
     /// Reads the record at `block` and feeds its operations to `txs`.

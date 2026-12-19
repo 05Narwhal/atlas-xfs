@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use atlas_fs_core::io::block::BlockTarget;
+use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 use atlas_fs_core::io::file::FileTarget;
 
 use super::inode::{S_IFDIR, S_IFREG, Time};
@@ -167,5 +167,36 @@ fn the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own() {
     assert!(
         image.changed_since(&untouched).is_empty(),
         "the reader wrote"
+    );
+}
+
+/// A record of the log that fails its checksum before the head is damage,
+/// not a cut: the writer refuses and leaves the volume as it is, and the
+/// reader says the log was not replayed (it must not call it clean).
+#[test]
+fn a_damaged_record_inside_the_log_is_refused_and_not_cleaned() {
+    use atlas_fs_core::error::Error;
+    use atlas_fs_core::fs::{FileSystem, JournalState};
+
+    let image = kernel_dirty();
+    // The first record sits at log block 2; its data starts at block 3.
+    let log_start = 307_256u64 * 512;
+    let at = log_start + 3 * 512 + 100;
+    let mut piece = [0u8; 512];
+    image.read_at(at - at % 512, &mut piece).unwrap();
+    piece[(at % 512) as usize] ^= 0x55;
+    image.write_at(at - at % 512, &piece).unwrap();
+    let before = image.copy();
+    let target: Arc<dyn BlockTarget> = image.clone();
+    match super::mount::mount_writable(target, super::mount::WriteOptions::default()) {
+        Err(Error::ReadOnly { .. }) => {}
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(image.changed_since(&before).is_empty(), "the volume changed");
+    let fs = crate::mount(image.clone()).unwrap();
+    assert!(
+        matches!(fs.info().journal, Some(JournalState::NotReplayed { .. })),
+        "{:?}",
+        fs.info().journal
     );
 }
