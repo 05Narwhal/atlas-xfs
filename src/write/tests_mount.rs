@@ -779,3 +779,35 @@ fn hostile_volumes_are_refused_without_panicking() {
     );
     assert_clean(&fs, "after refusals");
 }
+
+/// The trait's rule: a value longer than `max` is refused. It was cut to
+/// `max`, so a copy could write the shortened value and report success.
+#[test]
+fn a_value_longer_than_asked_for_is_refused_by_the_writable_mount() {
+    let image = Overlay::new(fixture("w_default"));
+    let fs = mount_writable(image, WriteOptions::default()).unwrap();
+    let writer = fs.writer().unwrap();
+    let file = writer
+        .create_file(
+            fs.root(),
+            "f",
+            &mut std::io::empty(),
+            0,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+    for len in [10u64, 6000] {
+        writer
+            .write_xattr(file, "user.v", &mut std::io::repeat(7), len, &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let got = fs.read_xattr(file, "user.v", 4);
+        assert!(matches!(got, Err(Error::Unsupported(_))), "{len}: {got:?}");
+        assert_eq!(
+            fs.read_xattr(file, "user.v", len as usize).unwrap(),
+            Some(vec![7; len as usize])
+        );
+    }
+}

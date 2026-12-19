@@ -629,9 +629,16 @@ impl FileSystem for XfsWrite {
             let Some(a) = found else {
                 return Ok(None);
             };
-            let mut value = s.attr_value(&item, &a)?;
-            value.truncate(max);
-            Ok(Some(value))
+            let len = match &a.value {
+                super::attr::Value::Bytes(v) => v.len() as u64,
+                super::attr::Value::Remote { len, .. } => u64::from(*len),
+            };
+            if len > max as u64 {
+                return Err(Error::unsupported(
+                    "an attribute value longer than the caller takes",
+                ));
+            }
+            Ok(Some(s.attr_value(&item, &a)?))
         })
     }
 
