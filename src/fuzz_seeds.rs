@@ -10,13 +10,24 @@ use super::test_image::load;
 /// The largest input the fuzz run accepts (`-max_len=1048576`).
 const MAX_SEED: usize = 1 << 20;
 
-/// The two small fixtures, cut to the first mebibyte: the superblock, the
-/// allocation group headers, the first inode chunk and the first directory
-/// blocks sit there. Disk Atlas writes the head of each as a `probe` seed too.
+/// The two small fixtures and the two with extended attributes, cut to the
+/// first mebibyte: the superblock, the allocation group headers, the first
+/// inode chunk and the first directory and attribute blocks sit there. Disk
+/// Atlas writes the head of each as a `probe` seed too.
 pub fn volumes() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("xfs-v4-tiny", load("v4_tiny").head(MAX_SEED)),
         ("xfs-v5-tiny", load("v5_tiny").head(MAX_SEED)),
+        (
+            "xfs-v4-attr",
+            super::test_image::load_packed(include_bytes!("fixtures/x_attr4.pack.zst"))
+                .head(MAX_SEED),
+        ),
+        (
+            "xfs-v5-attr",
+            super::test_image::load_packed(include_bytes!("fixtures/x_attr5.pack.zst"))
+                .head(MAX_SEED),
+        ),
     ]
 }
 

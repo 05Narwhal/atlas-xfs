@@ -382,3 +382,198 @@ fn damaged_volumes_fail_without_panicking() {
     assert!(mount(Arc::new(MemSource::new(Vec::new()))).is_err());
     assert!(mount(Arc::new(MemSource::new(vec![0u8; 512]))).is_err());
 }
+
+/// `s` repeated, cut to `n` bytes: the fixture script's `rep`.
+fn rep(s: &str, n: usize) -> Vec<u8> {
+    s.bytes().cycle().take(n).collect()
+}
+
+/// A volume from `make_attr_fixtures.sh`.
+fn attr_volume(v5: bool) -> Arc<super::test_image::Sparse> {
+    super::test_image::load_packed(if v5 {
+        include_bytes!("fixtures/x_attr5.pack.zst")
+    } else {
+        include_bytes!("fixtures/x_attr4.pack.zst")
+    })
+}
+
+fn attributes(fs: &Xfs, path: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let node = walk_to(fs, path);
+    fs.xattrs(node)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .into_iter()
+        .map(|x| {
+            let value = fs
+                .read_xattr(node, &x.name, 1 << 16)
+                .unwrap_or_else(|e| panic!("{path} {}: {e}", x.name))
+                .unwrap();
+            assert_eq!(value.len() as u64, x.size, "{path} {}", x.name);
+            (x.name, value)
+        })
+        .collect()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+/// The values are what `getfattr -d -m - -e hex` printed for the volume while
+/// the kernel had it mounted, less the parent pointers and XFS's own names for
+/// ACLs.
+#[test]
+fn attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them() {
+    let fs = mount(attr_volume(true)).unwrap();
+    let acl = attributes(&fs, "acl.txt");
+    assert_eq!(acl.keys().collect::<Vec<_>>(), ["system.posix_acl_access"]);
+    assert_eq!(
+        acl["system.posix_acl_access"],
+        unhex(
+            "0200000001000600ffffffff02000600e803000004000400ffffffff080005003200000010000700ffffffff20000400ffffffff"
+        )
+    );
+    let dir = attributes(&fs, "dir");
+    assert_eq!(dir.len(), 2);
+    assert_eq!(
+        dir["system.posix_acl_access"],
+        unhex(
+            "0200000001000700ffffffff02000700e803000004000500ffffffff10000700ffffffff20000500ffffffff"
+        )
+    );
+    assert_eq!(
+        dir["system.posix_acl_default"],
+        unhex(
+            "0200000001000700ffffffff02000700e803000004000500ffffffff080004003200000010000700ffffffff20000500ffffffff"
+        )
+    );
+    let short = attributes(&fs, "short");
+    assert_eq!(
+        short
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            ("security.c", &b"three"[..]),
+            ("trusted.b", &b"two"[..]),
+            ("user.a", &b"one"[..]),
+            ("user.empty", &b""[..]),
+        ]
+    );
+    let leaf = attributes(&fs, "leaf");
+    assert_eq!(leaf.len(), 20);
+    for i in 0..20 {
+        assert_eq!(
+            leaf[&format!("user.k{i}")],
+            rep(&format!("value-{i}-"), 100)
+        );
+    }
+    let node = attributes(&fs, "node");
+    assert_eq!(node.len(), 401);
+    for i in 0..400 {
+        assert_eq!(node[&format!("user.n{i}")], rep(&format!("value-{i}-"), 40));
+    }
+    assert_eq!(node["user.big"], rep("far-", 9000));
+    let remote = attributes(&fs, "remote");
+    assert_eq!(remote["user.big"], rep("big-", 60000));
+    assert_eq!(remote["user.small"], b"tiny");
+}
+
+/// Version 4: no checksums and no headers on value blocks. `xfs_db` wrote the
+/// attributes, every value that many `v`.
+#[test]
+fn version_4_attributes_read() {
+    let fs = mount(attr_volume(false)).unwrap();
+    let short = attributes(&fs, "short");
+    assert_eq!(short["user.a"], b"vvv");
+    assert_eq!(short["trusted.b"], b"vvv");
+    assert_eq!(short["security.c"], b"vvvvv");
+    assert_eq!(attributes(&fs, "leaf").len(), 20);
+    let node = attributes(&fs, "node");
+    assert_eq!(node.len(), 401);
+    assert_eq!(node["user.n399"], vec![b'v'; 40]);
+    assert_eq!(node["user.big"], vec![b'v'; 9000]);
+    assert_eq!(attributes(&fs, "remote")["user.big"], vec![b'v'; 60000]);
+}
+
+#[test]
+fn a_value_longer_than_asked_for_is_refused_not_cut() {
+    let fs = mount(attr_volume(true)).unwrap();
+    for (path, name) in [
+        ("remote", "user.big"),
+        ("short", "user.a"),
+        ("acl.txt", "system.posix_acl_access"),
+    ] {
+        let node = walk_to(&fs, path);
+        assert!(
+            matches!(fs.read_xattr(node, name, 2), Err(Error::Unsupported(_))),
+            "{path}"
+        );
+    }
+    let node = walk_to(&fs, "short");
+    assert_eq!(fs.read_xattr(node, "user.none", 8).unwrap(), None);
+    assert_eq!(
+        fs.read_xattr(node, "trusted.SGI_ACL_FILE", 8).unwrap(),
+        None
+    );
+}
+
+/// Version 4 has no checksums, so damage reaches the parsers: every byte of the
+/// headers and first entries of every attribute block, one at a time, and a
+/// leaf that points at itself.
+#[test]
+fn damaged_attribute_blocks_fail_without_panicking() {
+    let base = attr_volume(false);
+    let fs = mount(base.clone()).unwrap();
+    let node = walk_to(&fs, "node");
+    let mut buf = Vec::new();
+    let core = fs.inner.node_core(node.0, &mut buf).unwrap();
+    let fork = core.attr_fork(&buf).unwrap().unwrap();
+    let runs = fs.inner.load_attr_runs(&core, fork).unwrap();
+    let blocks: Vec<u64> = runs
+        .iter()
+        .flat_map(|r| (0..r.count).map(|i| fs.inner.geo.block_offset(r.start + i).unwrap()))
+        .collect();
+    let try_with = |patches: Vec<(u64, u8)>| {
+        let fs = mount(Arc::new(Patched {
+            base: base.clone(),
+            patches,
+            len: base.len(),
+        }))
+        .unwrap();
+        let listed = fs.xattrs(node);
+        if let Ok(list) = &listed {
+            for x in list
+                .iter()
+                .take(8)
+                .chain(list.iter().filter(|x| x.size > 1000))
+            {
+                let _ = fs.read_xattr(node, &x.name, 1 << 16);
+            }
+        }
+        listed
+    };
+    for &at in &blocks {
+        for offset in 0..80u64 {
+            let _ = try_with(vec![(at + offset, 0xFF)]);
+            let _ = try_with(vec![(at + offset, 0x01)]);
+        }
+    }
+    // A leaf whose next block is itself. The first block is the node; its first
+    // child (at 16 in the header, `before` of the first entry) is a leaf.
+    let mut head = [0u8; 24];
+    base.read_at(blocks[0], &mut head).unwrap();
+    assert_eq!(&head[8..10], &[0xFE, 0xBE], "the node form");
+    let child = u32::from_be_bytes(head[20..24].try_into().unwrap());
+    let leaf = blocks[child as usize];
+    let mut forw = [0u8; 4];
+    base.read_at(leaf, &mut forw).unwrap();
+    let patches = forw
+        .iter()
+        .zip(child.to_be_bytes())
+        .enumerate()
+        .map(|(i, (old, new))| (leaf + i as u64, old ^ new))
+        .collect();
+    let error = try_with(patches).expect_err("a loop");
+    assert!(error.to_string().contains("loop"), "{error}");
+}

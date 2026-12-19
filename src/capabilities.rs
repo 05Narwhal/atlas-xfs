@@ -11,8 +11,10 @@ const XFS_READ: &[Cell] = &[
         Cell::new(F::Browse, L::GeneratedImages).proof("release:XFS"),
         Cell::new(F::ReadData, L::GeneratedImages).proof("release:XFS"),
         Cell::new(F::Journal, L::Partial).proof("test:the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own").note("the log is looked at on every mount: this crate's own unclosed log is taken in, in memory; a log the kernel wrote is reported (JournalState::NotReplayed) and not applied, so the volume shows the state before its last changes"),
-        Cell::new(F::Xattrs, L::NotSupported).note("extended attributes are not read by the read-only mount"),
-        Cell::new(F::Acls, L::NotApplicable).note("POSIX ACLs are extended attributes"),
+        Cell::new(F::Xattrs, L::GeneratedImages)
+            .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
+        Cell::new(F::Acls, L::GeneratedImages)
+            .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
         Cell::new(F::Compression, L::NotApplicable),
         Cell::new(F::Encryption, L::NotApplicable).note("XFS has no encryption feature; an encrypted volume is a layer below it (LUKS)"),
 ];

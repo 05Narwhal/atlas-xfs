@@ -89,6 +89,12 @@ pub(super) struct Core {
     flags: u16,
     fork_start: usize,
     fork_end: usize,
+    /// Where the attribute fork lies in the inode; empty when there is none.
+    attr_start: usize,
+    attr_end: usize,
+    /// How the attribute fork stores its blocks (`di_aformat`, as written).
+    pub aformat: u8,
+    anextents: u64,
 }
 
 impl Core {
@@ -113,6 +119,16 @@ impl Core {
     pub fn fork<'a>(&self, buf: &'a [u8]) -> Result<&'a [u8]> {
         buf.get(self.fork_start..self.fork_end)
             .ok_or_else(|| other("an inode's data fork is outside the inode"))
+    }
+
+    /// The attribute fork inside `buf`, `None` when the inode has none.
+    pub fn attr_fork<'a>(&self, buf: &'a [u8]) -> Result<Option<&'a [u8]>> {
+        if self.attr_start == 0 {
+            return Ok(None);
+        }
+        buf.get(self.attr_start..self.attr_end)
+            .map(Some)
+            .ok_or_else(|| other("an inode's attribute fork is outside the inode"))
     }
 }
 
@@ -222,6 +238,17 @@ pub(super) fn parse_core(geo: &Geometry, ino: u64, buf: &[u8]) -> Result<Core> {
                 )
             })?
     };
+    let fork_end = core_len.saturating_add(fork_len);
+    let (attr_start, attr_end) = if forkoff == 0 {
+        (0, 0)
+    } else {
+        (fork_end, buf.len())
+    };
+    let anextents = if flags2 & DIFLAG2_NREXT64 != 0 {
+        u64::from(be32(buf, 76)?)
+    } else {
+        u64::from(be16(buf, 80)?)
+    };
     Ok(Core {
         ino,
         mode,
@@ -236,7 +263,11 @@ pub(super) fn parse_core(geo: &Geometry, ino: u64, buf: &[u8]) -> Result<Core> {
         nextents,
         flags: be16(buf, 90)?,
         fork_start: core_len,
-        fork_end: core_len.saturating_add(fork_len),
+        fork_end,
+        attr_start,
+        attr_end,
+        aformat: u8_at(buf, 83)?,
+        anextents,
     })
 }
 
@@ -318,22 +349,36 @@ impl Inner {
         if core.flags & DIFLAG_REALTIME != 0 {
             return Err(Error::Unsupported("XFS realtime files".into()));
         }
-        let fork = core.fork(ibuf)?;
+        self.fork_runs(core, core.fork(ibuf)?, core.format, core.nextents)
+    }
+
+    /// The extent map of the attribute fork `fork` of `core`, which is in
+    /// extent or B-tree format.
+    pub(super) fn load_attr_runs(&self, core: &Core, fork: &[u8]) -> Result<Vec<Run>> {
+        let format = match core.aformat {
+            2 => Format::Extents,
+            3 => Format::Btree,
+            other => return Err(invalid("di_aformat", u64::from(other))),
+        };
+        self.fork_runs(core, fork, format, core.anextents)
+    }
+
+    fn fork_runs(&self, core: &Core, fork: &[u8], format: Format, count: u64) -> Result<Vec<Run>> {
         let mut runs = Collector {
             geo: &self.geo,
             out: Vec::new(),
             next_off: 0,
         };
-        match core.format {
+        match format {
             Format::Extents => {
-                let n = usize::try_from(core.nextents)
+                let n = usize::try_from(count)
                     .ok()
                     .filter(|&n| n <= MAX_EXTENTS)
                     .ok_or_else(|| limit("extents of a file", MAX_EXTENTS as u64))?;
                 if n.checked_mul(16).is_none_or(|need| need > fork.len()) {
                     return Err(out_of_range(
                         "di_nextents",
-                        core.nextents,
+                        count,
                         "data fork records",
                         u64::try_from(fork.len() / 16).unwrap_or(0),
                     ));

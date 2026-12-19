@@ -9,14 +9,16 @@
 //!
 //! A node id is the inode number. Metadata read from the disk is checked
 //! before use: every length, offset and count, the checksum of version 5
-//! blocks and inodes, and the owner and number each one records. The log is
-//! never replayed, so a volume that was not unmounted cleanly may show the
-//! state before its last changes.
+//! blocks and inodes, and the owner and number each one records. A log this
+//! crate wrote and never closed is taken in, in memory; a log the kernel wrote
+//! is reported and not replayed, so a volume that was not unmounted cleanly
+//! may show the state before its last changes. Extended attributes are read in
+//! every form, POSIX ACLs in the form Linux shows them.
 //!
-//! Not supported by [`mount`]: realtime files, extended attributes, the free-space map
-//! (so no shading on the disk strip), the metadata directory feature of the
-//! newest kernels, and names that the hash index would find faster (lookups
-//! scan the directory).
+//! Not supported by [`mount`]: realtime files, the free-space map (so no
+//! shading on the disk strip), the metadata directory feature of the newest
+//! kernels, and names that the hash index would find faster (lookups scan the
+//! directory).
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -76,10 +78,12 @@ use std::sync::{Arc, Mutex};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, Metadata, NodeId,
-    NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo,
+    NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
 
+mod acl;
+mod attr;
 mod bytes;
 mod crc;
 mod dir;
@@ -665,6 +669,33 @@ impl FileSystem for Xfs {
             }
             _ => Err(Error::NoSuchStream { node: node.0 }),
         }
+    }
+
+    fn xattrs(&self, node: NodeId) -> Result<Vec<XattrInfo>> {
+        let mut buf = Vec::new();
+        let core = self.inner.node_core(node.0, &mut buf)?;
+        Ok(self
+            .inner
+            .attrs(&core, &buf)?
+            .iter()
+            .filter_map(|a| {
+                a.full_name().map(|name| XattrInfo {
+                    name,
+                    size: a.size(),
+                })
+            })
+            .collect())
+    }
+
+    fn read_xattr(&self, node: NodeId, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        let mut buf = Vec::new();
+        let core = self.inner.node_core(node.0, &mut buf)?;
+        let attrs = self.inner.attrs(&core, &buf)?;
+        attrs
+            .iter()
+            .find(|a| a.full_name().is_some_and(|n| n == name))
+            .map(|a| self.inner.attr_value(&core, &buf, a, max))
+            .transpose()
     }
 
     fn identity(&self) -> Option<VolumeIdentity> {

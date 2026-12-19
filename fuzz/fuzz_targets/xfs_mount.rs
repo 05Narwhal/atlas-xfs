@@ -64,6 +64,11 @@ fn walk(volume: &xfs::Xfs, dir: NodeId, depth: usize, budget: &mut usize) {
             let _ = volume.lookup(dir, entry.name);
             let _ = volume.metadata(entry.node);
             let _ = volume.extents(entry.node, Stream::Data);
+            if let Ok(attrs) = volume.xattrs(entry.node) {
+                for x in attrs.iter().take(8) {
+                    let _ = volume.read_xattr(entry.node, &x.name, 1 << 16);
+                }
+            }
             read_some(volume, entry.node);
             if entry.is_browsable() {
                 subdirs.push(entry.node);
