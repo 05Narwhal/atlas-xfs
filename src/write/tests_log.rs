@@ -73,3 +73,38 @@ fn inspect_an_image() {
         Err(e) => println!("refused: {e}"),
     }
 }
+
+/// A volume whose log the kernel wrote and never closed (`l_dirty`: files,
+/// a rename, a link and an attribute, then a shutdown with the log flushed).
+fn kernel_dirty() -> Arc<super::tests::Overlay> {
+    use crate::test_image::load_packed;
+    super::tests::Overlay::new(load_packed(include_bytes!("../fixtures/l_dirty.pack.zst")))
+}
+
+/// Y5 A2 found no test that a log only Linux can replay is refused: the
+/// refusal is `ReadOnly` with the reason, and not one byte of the volume
+/// changes, whichever way it is looked at first.
+#[test]
+fn a_volume_with_a_log_only_linux_can_replay_is_refused_and_left_untouched() {
+    use atlas_fs_core::error::Error;
+
+    let image = kernel_dirty();
+    let before = image.copy();
+    let refused = |r: atlas_fs_core::error::Result<super::mount::XfsWrite>| match r {
+        Err(Error::ReadOnly { reason }) => reason,
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    };
+    let target: Arc<dyn BlockTarget> = image.clone();
+    let reason = refused(super::mount::mount_writable(
+        target,
+        super::mount::WriteOptions::default(),
+    ));
+    assert!(reason.contains("Linux can replay"), "{reason}");
+    // Again, as a second attempt after the first: the same answer.
+    let target: Arc<dyn BlockTarget> = image.clone();
+    refused(super::mount::mount_writable(
+        target,
+        super::mount::WriteOptions::default(),
+    ));
+    assert!(image.changed_since(&before).is_empty(), "the volume changed");
+}

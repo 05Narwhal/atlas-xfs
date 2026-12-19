@@ -1,8 +1,8 @@
 # Packs an XFS image into the sparse fixture format the tests read:
 #   u64 LE total length, then records of (u64 LE offset, u32 LE length, bytes)
 # for every run of non-zero 4 KiB chunks. The internal log is zeroed first (the
-# reader never looks at it). Compress the result with zstd.
-# Usage: pack.py <image> <output>
+# reader never looks at it), unless --keep-log is given. Compress the result with zstd.
+# Usage: pack.py <image> <output> [--keep-log]
 import struct
 import sys
 
@@ -15,7 +15,8 @@ logblocks = struct.unpack(">I", img[96:100])[0]
 agblklog = img[124]
 agno, agbno = logstart >> agblklog, logstart & ((1 << agblklog) - 1)
 log_off = (agno * agblocks + agbno) * bs
-img[log_off : log_off + logblocks * bs] = bytes(logblocks * bs)
+if "--keep-log" not in sys.argv:
+    img[log_off : log_off + logblocks * bs] = bytes(logblocks * bs)
 
 out = bytearray(struct.pack("<Q", len(img)))
 run_start = None
