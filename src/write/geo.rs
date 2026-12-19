@@ -178,7 +178,7 @@ impl Geo {
             .map_err(|_| invalid("sb_agblocks", base.geo.ag_blocks))?;
         let ag_count = u32::try_from(base.geo.ag_count)
             .map_err(|_| invalid("sb_agcount", base.geo.ag_count))?;
-        if block_size < 1024 || sect_size > block_size {
+        if strict && (block_size < 1024 || sect_size > block_size) {
             return Err(refuse("XFS blocks under 1 KiB are not written"));
         }
         let agfl_slots = (sect_size as usize)

@@ -16,10 +16,14 @@ use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::JournalState;
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 
-use super::geo::Geo;
+use super::geo::{Geo, sb_at};
 use super::log::{Log, State};
 use super::space::replayed_sectors;
+use crate::bytes::{be32, be64};
 use crate::invalid;
+
+/// Bytes of a replayed log the reader keeps in memory at most.
+const MAX_OVERLAY: u64 = 64 << 20;
 
 /// A source that refuses every write, so that [`Log`] can look at a volume
 /// the reader holds.
@@ -105,6 +109,16 @@ pub(crate) fn open(
 ) -> (Arc<dyn BlockSource>, JournalState) {
     let not_replayed =
         |source, e: &Error| (source, JournalState::NotReplayed { reason: reason(e) });
+    let external = be32(head, sb_at::LOGBLOCKS).is_ok_and(|n| n == 0)
+        || be64(head, sb_at::LOGSTART).is_ok_and(|n| n == 0);
+    if external {
+        return (
+            source,
+            JournalState::NotReplayed {
+                reason: "the log is on another device, which is not read".into(),
+            },
+        );
+    }
     let geo = match Geo::for_log(head) {
         Ok(geo) => geo,
         Err(e) => return not_replayed(source, &e),
@@ -122,6 +136,13 @@ pub(crate) fn open(
             match replayed_sectors(&*source, txs.into_iter().flatten()) {
                 Ok(sectors) => {
                     let unit = u64::from(source.sector_size().max(512));
+                    // Held in memory for as long as the volume is mounted.
+                    if (sectors.len() as u64).saturating_mul(unit) > MAX_OVERLAY {
+                        return not_replayed(
+                            source,
+                            &crate::other("a log with too much to take in"),
+                        );
+                    }
                     let state = JournalState::Replayed {
                         transactions: count,
                         stopped_early: false,

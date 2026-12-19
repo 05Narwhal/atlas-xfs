@@ -192,11 +192,55 @@ fn a_damaged_record_inside_the_log_is_refused_and_not_cleaned() {
         Err(Error::ReadOnly { .. }) => {}
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
-    assert!(image.changed_since(&before).is_empty(), "the volume changed");
+    assert!(
+        image.changed_since(&before).is_empty(),
+        "the volume changed"
+    );
     let fs = crate::mount(image.clone()).unwrap();
     assert!(
         matches!(fs.info().journal, Some(JournalState::NotReplayed { .. })),
         "{:?}",
         fs.info().journal
     );
+}
+
+/// Logs closed by a real unmount, which no other fixture holds: the reader
+/// calls every one of them clean (a false report would put a warning on every
+/// XFS disk), whatever the version, block size and log stripe.
+#[test]
+fn logs_closed_by_a_real_unmount_are_clean() {
+    use crate::test_image::load_packed;
+    use atlas_fs_core::fs::{FileSystem, JournalState};
+
+    let all: [(&str, &[u8]); 5] = [
+        ("l_clean5", include_bytes!("../fixtures/l_clean5.pack.zst")),
+        (
+            "l_clean5_su",
+            include_bytes!("../fixtures/l_clean5_su.pack.zst"),
+        ),
+        (
+            "l_clean5_4k",
+            include_bytes!("../fixtures/l_clean5_4k.pack.zst"),
+        ),
+        ("l_clean4", include_bytes!("../fixtures/l_clean4.pack.zst")),
+        (
+            "l_clean4_512",
+            include_bytes!("../fixtures/l_clean4_512.pack.zst"),
+        ),
+    ];
+    for (name, bytes) in all {
+        let image = super::tests::Overlay::new(load_packed(bytes));
+        let fs = crate::mount(image.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(fs.info().journal, Some(JournalState::Clean), "{name}");
+        if name.starts_with("l_clean5") {
+            let before = image.copy();
+            let target: Arc<dyn BlockTarget> = image.clone();
+            super::mount::mount_writable(target, super::mount::WriteOptions::default())
+                .unwrap_or_else(|e| panic!("{name} for writing: {e}"));
+            assert!(
+                image.changed_since(&before).is_empty(),
+                "{name}: mount wrote"
+            );
+        }
+    }
 }

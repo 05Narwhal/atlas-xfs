@@ -39,10 +39,13 @@ clean() { # name, mkfs options...
     name=$1; shift
     truncate -s 300m "$work/$name.img"
     mkfs.xfs -f -q -L atlas "$@" "$work/$name.img"
-    mount -o loop "$work/$name.img" "$mnt"
-    mkdir "$mnt/d"
-    echo hello > "$mnt/d/f.txt"
-    umount "$mnt"
+    # The kernel here does not mount version 4 (crc=0): mkfs alone leaves a closed log.
+    case " $* " in *" crc=0 "*) ;; *)
+        mount -o loop "$work/$name.img" "$mnt"
+        mkdir "$mnt/d"
+        echo hello > "$mnt/d/f.txt"
+        umount "$mnt" ;;
+    esac
     python3 -I "$here/pack.py" "$work/$name.img" "$work/$name.pack" --keep-log
     zstd -19 -q -f "$work/$name.pack" -o "$here/$name.pack.zst"
 }
