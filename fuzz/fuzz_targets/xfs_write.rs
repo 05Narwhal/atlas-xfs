@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Fuzzes writing to an XFS volume that is damaged.
+//! Fuzzes writing to, and reading, an XFS volume that is damaged.
 //!
 //! The volume is one of the writer's small test volumes, as made or left with
 //! a log to replay. The input names damage to its metadata blocks and its log
@@ -383,6 +383,14 @@ fuzz_target!(|data: &[u8]| {
     let volume = Overlay::new(start.base.clone(), start.pieces.clone());
     let count = input.byte() % (MAX_PATCHES + 1);
     damage(&volume, start, &mut input, count, flags & 0x80 == 0);
+    // The read mount looks at the log too (its own unclosed log is taken in in
+    // memory), so a damaged log reaches that path as well.
+    if flags & 0x10 != 0
+        && let Ok(read) = atlas_xfs::mount(volume.clone())
+    {
+        let _ = read.info();
+        let _ = read.read_dir(read.root());
+    }
     let Ok(fs) = mount_writable(volume, WriteOptions::default()) else {
         return;
     };
