@@ -255,6 +255,9 @@ pub(crate) struct Log {
     tid: u32,
     /// The sequence number of the last record looked at or written.
     last: u64,
+    /// Only the unmount record is understood: a log with anything after it
+    /// is "only Linux can replay" (the logs of version 4 volumes).
+    closed_only: bool,
 }
 
 fn unsupported_log() -> Error {
@@ -276,7 +279,15 @@ impl Log {
             head: 0,
             tid: 0x1000_0001,
             last: 0,
+            closed_only: false,
         }
+    }
+
+    /// The log of a volume this writer never writes: told apart only as
+    /// closed or not.
+    pub fn closed_only(mut self) -> Self {
+        self.closed_only = true;
+        self
     }
 
     /// The cycle, the head and the length in 512 byte units.
@@ -364,6 +375,9 @@ impl Log {
         self.last = be64(&first, 16)?;
         if Self::is_unmount(&first)? {
             return Ok(State::Clean);
+        }
+        if self.closed_only {
+            return Err(unsupported_log());
         }
         self.replay_plan(head, last_header, &first)
     }

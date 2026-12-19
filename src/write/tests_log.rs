@@ -106,5 +106,66 @@ fn a_volume_with_a_log_only_linux_can_replay_is_refused_and_left_untouched() {
         target,
         super::mount::WriteOptions::default(),
     ));
-    assert!(image.changed_since(&before).is_empty(), "the volume changed");
+    assert!(
+        image.changed_since(&before).is_empty(),
+        "the volume changed"
+    );
+}
+
+/// The reader looks at the log: Linux's unclosed log is reported and the
+/// volume reads as it is on the disk; this crate's own unclosed log (a cut
+/// after the log was written, before the blocks were) is taken in, in
+/// memory, and not one byte is written.
+#[test]
+fn the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own() {
+    use atlas_fs_core::fs::{FileSystem, JournalState};
+
+    let names = |fs: &crate::Xfs| {
+        let mut stream = fs.read_dir(fs.root()).unwrap();
+        let mut batch = atlas_fs_core::fs::DirBatch::new();
+        while stream.next_batch(&mut batch, 64).unwrap() == atlas_fs_core::fs::DirProgress::More {}
+        batch.iter().map(|e| e.name.to_string()).collect::<Vec<_>>()
+    };
+
+    // Linux's: reported, read as it is.
+    let image = kernel_dirty();
+    let fs = crate::mount(image.clone()).unwrap();
+    assert!(
+        matches!(&fs.info().journal, Some(JournalState::NotReplayed { reason }) if reason.contains("Linux can replay")),
+        "{:?}",
+        fs.info().journal
+    );
+    // On the disk the kernel's own changes are still in its log: the root
+    // is empty here, which is the stale picture the report warns about.
+    assert!(names(&fs).is_empty());
+
+    // Ours: the log written, the blocks not.
+    let image = super::tests::Overlay::new(super::tests::fixture("w_default"));
+    let clean = crate::mount(image.clone()).unwrap();
+    assert_eq!(clean.info().journal, Some(JournalState::Clean));
+    let before = names(&clean);
+    let target: Arc<dyn BlockTarget> = image.clone();
+    let mut space = Space::open(target).unwrap();
+    space.recover().unwrap();
+    let top = space.geo.root_ino;
+    space
+        .create_node(top, b"logged", S_IFDIR | 0o755, NOW)
+        .unwrap();
+    space.commit_stage(1).unwrap();
+    drop(space);
+    let untouched = image.copy();
+    let fs = crate::mount(image.clone()).unwrap();
+    assert_eq!(
+        fs.info().journal,
+        Some(JournalState::Replayed {
+            transactions: 1,
+            stopped_early: false
+        })
+    );
+    let now = names(&fs);
+    assert!(now.iter().any(|n| n == "logged"), "{now:?} from {before:?}");
+    assert!(
+        image.changed_since(&untouched).is_empty(),
+        "the reader wrote"
+    );
 }

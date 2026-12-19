@@ -31,6 +31,7 @@ pub(crate) mod log;
 pub(crate) mod mount;
 pub(crate) mod names;
 pub(crate) mod refcount;
+pub(crate) mod replay;
 pub(crate) mod rmap;
 pub(crate) mod shapes;
 pub(crate) mod space;

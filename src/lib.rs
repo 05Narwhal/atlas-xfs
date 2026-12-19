@@ -190,6 +190,9 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Xfs> {
     let mut head = vec![0u8; want];
     source.read_at(0, &mut head)?;
     let sb = Superblock::parse(&head)?;
+    // The log: the volume's own unclosed log is taken in, in memory; one only
+    // Linux can replay is reported, and the volume reads as it is.
+    let (source, journal) = write::replay::open(source, &head, sb.geo.v5);
     let inner = Inner {
         source,
         geo: sb.geo.clone(),
@@ -214,6 +217,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Xfs> {
         label
     });
     info.format = Some("XFS");
+    info.journal = Some(journal);
     info.total_bytes = Some(total);
     info.free_bytes = Some(free.saturating_mul(sb.geo.block_size));
     let mut change = [0u8; 16];

@@ -109,28 +109,39 @@ impl Geo {
     /// Reads the primary superblock and refuses what the writer cannot keep
     /// right. `sector` holds at least the first 4096 bytes of the volume.
     pub fn parse(sector: &[u8]) -> Result<Self> {
+        Self::parse_as(sector, true)
+    }
+
+    /// The geometry the log needs, of a volume the writer may refuse: the
+    /// reader looks at the log of any version and checks only what the log
+    /// itself depends on.
+    pub fn for_log(sector: &[u8]) -> Result<Self> {
+        Self::parse_as(sector, false)
+    }
+
+    fn parse_as(sector: &[u8], strict: bool) -> Result<Self> {
         if be32(sector, 0)? != MAGIC {
             return Err(invalid("sb_magicnum", u64::from(be32(sector, 0)?)));
         }
         let base = Superblock::parse(sector)?;
-        if !base.geo.v5 {
+        if strict && !base.geo.v5 {
             return Err(refuse("older XFS: write it on Linux"));
         }
         let sect_size = u32::from(be16(sector, sb_at::SECTSIZE)?);
         let whole = sector
             .get(..sect_size as usize)
             .ok_or_else(|| invalid("sb_sectsize", u64::from(sect_size)))?;
-        if crc32c_zeroed(whole, sb_at::CRC) != Some(le32(whole, sb_at::CRC)?) {
+        if strict && crc32c_zeroed(whole, sb_at::CRC) != Some(le32(whole, sb_at::CRC)?) {
             return Err(refuse("the superblock checksum does not match"));
         }
         let incompat = be32(sector, sb_at::INCOMPAT)?;
         let ro = be32(sector, sb_at::RO_COMPAT)?;
-        if incompat & !WRITE_INCOMPAT != 0 {
+        if strict && incompat & !WRITE_INCOMPAT != 0 {
             return Err(refuse(
                 "the volume has XFS features this writer does not know",
             ));
         }
-        if ro & !WRITE_RO != 0 {
+        if strict && ro & !WRITE_RO != 0 {
             return Err(refuse(
                 "the volume has XFS features this writer does not know",
             ));
@@ -138,16 +149,17 @@ impl Geo {
         if be32(sector, sb_at::LOG_INCOMPAT)? != 0 {
             return Err(refuse("the log needs a newer XFS: mount it on Linux once"));
         }
-        if be64(sector, sb_at::RBLOCKS)? != 0 {
+        if strict && be64(sector, sb_at::RBLOCKS)? != 0 {
             return Err(refuse("XFS realtime volumes are not written"));
         }
-        if be16(sector, sb_at::QFLAGS)? != 0 {
+        if strict && be16(sector, sb_at::QFLAGS)? != 0 {
             return Err(refuse("quotas are on: write it on Linux"));
         }
         if be32(sector, sb_at::LOGBLOCKS)? == 0 || be64(sector, sb_at::LOGSTART)? == 0 {
             return Err(refuse("XFS volumes with an external log are not written"));
         }
-        if incompat & INCOMPAT_FTYPE == 0 || be16(sector, 100)? & VERSION_ASCII_CI != 0 {
+        if strict && (incompat & INCOMPAT_FTYPE == 0 || be16(sector, 100)? & VERSION_ASCII_CI != 0)
+        {
             return Err(refuse(
                 "XFS without file types, or with case-insensitive names, is not written",
             ));

@@ -13,7 +13,7 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::io::block::BlockTarget;
+use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
 use super::ag::{Ag, agf, agi};
 use super::alloc::Want;
@@ -45,6 +45,18 @@ const MAX_REPLAY_SECTORS: usize = 1 << 19;
 
 /// Writes the pieces a log holds, in order, as whole sectors.
 fn apply(target: &dyn BlockTarget, regions: impl Iterator<Item = Region>) -> Result<()> {
+    for (at, sector) in replayed_sectors(target, regions)? {
+        target.write_at(at, &sector)?;
+    }
+    Ok(())
+}
+
+/// The whole sectors of `source` that the pieces a log holds change, as they
+/// read after the log is taken in. Nothing is written.
+pub(crate) fn replayed_sectors(
+    target: &dyn BlockSource,
+    regions: impl Iterator<Item = Region>,
+) -> Result<BTreeMap<u64, Vec<u8>>> {
     let unit = u64::from(target.sector_size().max(512));
     let size = usize::try_from(unit).map_err(|_| invalid("sector size", unit))?;
     let mut sectors: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
@@ -77,10 +89,7 @@ fn apply(target: &dyn BlockTarget, regions: impl Iterator<Item = Region>) -> Res
             done = done.saturating_add(take);
         }
     }
-    for (at, sector) in sectors {
-        target.write_at(at, &sector)?;
-    }
-    Ok(())
+    Ok(sectors)
 }
 
 /// An allocation request.
