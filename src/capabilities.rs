@@ -10,7 +10,7 @@ use atlas_fs_core::capability::{Capabilities, Cell, Feature as F, Kind, Level as
 const XFS_READ: &[Cell] = &[
         Cell::new(F::Browse, L::GeneratedImages).proof("release:XFS"),
         Cell::new(F::ReadData, L::GeneratedImages).proof("release:XFS"),
-        Cell::new(F::Journal, L::NotSupported).note("mount() does not replay the log; a volume that was not unmounted cleanly may show the state before its last changes"),
+        Cell::new(F::Journal, L::Partial).proof("test:the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own").note("the log is looked at on every mount: this crate's own unclosed log is taken in, in memory; a log the kernel wrote is reported (JournalState::NotReplayed) and not applied, so the volume shows the state before its last changes"),
         Cell::new(F::Xattrs, L::NotSupported).note("extended attributes are not read by the read-only mount"),
         Cell::new(F::Acls, L::NotApplicable).note("POSIX ACLs are extended attributes"),
         Cell::new(F::Compression, L::NotApplicable),

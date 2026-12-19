@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `mount` reports the volume's log in `VolumeInfo::journal` and takes in, in memory, an unclosed log this crate wrote. A log the kernel wrote is reported as `NotReplayed`.
+- Writing: a log record that fails its checksum before the head of the log is now refused (`ReadOnly`) and the volume is left untouched; before, a damaged log was closed over.
+- Tests: a log only Linux can replay is refused for writing; logs closed by a real unmount read as clean (version 4 and 5, 512 B and 4 KiB blocks, log stripe).
+
 ## 26.1.1-a
 
 - Licence: MPL-2.0. The releases up to 26.0.x were published under MIT OR Apache-2.0 and keep that licence; the version moves to 26.1.1-a so the new licence is on crates.io.

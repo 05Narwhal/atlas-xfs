@@ -71,7 +71,7 @@ A node id is the inode number. Metadata read from the disk is checked before use
 
 ## Limits
 
-Reading: the log is never replayed by `mount`, so a volume that was not unmounted cleanly may show the state before its last changes. Not supported: realtime files, extended attributes (the writable mount has them), the free-space map, and the metadata directory feature of the newest kernels. Lookups scan the directory rather than using the hash index.
+Reading: `mount` looks at the log and reports it in `VolumeInfo::journal`. A log this crate wrote itself and never closed (a cut during a write) is taken in, in memory, and nothing is written. A log the kernel wrote and never closed is reported (`NotReplayed`) and not applied, so the volume may show the state before its last changes; mount it on Linux once. Not supported: realtime files, extended attributes (the writable mount has them), the free-space map, and the metadata directory feature of the newest kernels. Lookups scan the directory rather than using the hash index.
 
 Writing is refused, with the reason, for: version 4 volumes, quotas, a realtime section, an external log, features the writer does not know, volumes without file types or with case-insensitive names, and a log that holds changes only Linux can replay (mount it on Linux once). A folder block stored in pieces, a file with more hard links or attributes than one leaf block holds (about a hundred links), and a change too large for the log are refused for that operation. Holes and compression in new files are not written. File data is written once, to free blocks; blocks shared by reflink are never written in place.
 
@@ -146,7 +146,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 |---|---|---|
 | Browse | generated images (`release:XFS`) | - |
 | Read data | generated images (`release:XFS`) | - |
-| Journal | not supported: mount() does not replay the log; a volume that was not unmounted cleanly may show the state before its last changes | generated images (`release:XFS`): every operation is one logged transaction; the writer replays what it logged itself |
+| Journal | partial (`test:the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own`): the log is looked at on every mount: this crate's own unclosed log is taken in, in memory; a log the kernel wrote is reported (JournalState::NotReplayed) and not applied, so the volume shows the state before its last changes | generated images (`release:XFS`): every operation is one logged transaction; the writer replays what it logged itself |
 | Extended attributes | not supported: extended attributes are not read by the read-only mount | generated images (`release:XFS`) |
 | ACLs | n/a: POSIX ACLs are extended attributes | n/a |
 | Compression | n/a | n/a |
