@@ -385,9 +385,15 @@ impl Log {
     /// The block of the last record header before `head`.
     fn last_header(&self, head: u64) -> Result<u64> {
         const STEP: u64 = 128;
+        // A record is at most `MAX_RECORD` bytes after its header (and the
+        // extra headers of a large one): a header further back than this
+        // before the head means a log that is not ours. Without the bound,
+        // a log of up to 2 GiB with no header read whole (0.5 s for 1.5 GB
+        // of zeros on a fast disk, measured).
+        const MAX_SEARCH: u64 = (MAX_RECORD as u64 / BB as u64) * 2 + STEP;
         let mut end = head;
         let mut searched = 0u64;
-        while searched < self.bb {
+        while searched < self.bb.min(MAX_SEARCH) {
             let from = end.saturating_sub(STEP);
             let count = end.saturating_sub(from);
             if count == 0 {

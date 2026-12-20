@@ -580,7 +580,7 @@ fn damaged_attribute_blocks_fail_without_panicking() {
 
 /// The bytes of a block of `base` with `edits` applied and its checksum made
 /// right again, as the xor patches `Patched` takes.
-fn retag(
+pub(super) fn retag(
     base: &Arc<super::test_image::Sparse>,
     at: u64,
     len: usize,

@@ -52,6 +52,6 @@ pub const CAPABILITIES: &[Capabilities] = &[
         .crate_name("atlas-xfs")
         .limits(&[
         "Writing opens version 5 volumes without quotas, a realtime section or an external log; the others stay read-only.",
-        "Realtime files, the free-space map and the metadata directory feature of the newest kernels are not supported.",
+        "Realtime files are read when the volume is opened with its realtime device (`mount_with_realtime`; without it they are refused by name) and have no extents to report; the free-space map and the metadata directory feature of the newest kernels are not supported.",
         ]),
 ];

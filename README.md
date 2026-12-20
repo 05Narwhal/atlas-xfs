@@ -71,7 +71,7 @@ A node id is the inode number. Metadata read from the disk is checked before use
 
 ## Limits
 
-Reading: `mount` looks at the log and reports it in `VolumeInfo::journal`. A log this crate wrote itself and never closed (a cut during a write) is taken in, in memory, and nothing is written. A log the kernel wrote and never closed is reported (`NotReplayed`) and not applied, so the volume may show the state before its last changes; mount it on Linux once. Extended attributes are read in every form (in the inode, one leaf block, a tree of leaves, large values), and POSIX ACLs come out as `system.posix_acl_access` and `system.posix_acl_default`, as Linux shows them. Not supported: realtime files, the free-space map, and the metadata directory feature of the newest kernels. Lookups scan the directory rather than using the hash index.
+Reading: `mount` looks at the log and reports it in `VolumeInfo::journal`. A log this crate wrote itself and never closed (a cut during a write) is taken in, in memory, and nothing is written. A log the kernel wrote and never closed is reported (`NotReplayed`) and not applied, so the volume may show the state before its last changes; mount it on Linux once. Extended attributes are read in every form (in the inode, one leaf block, a tree of leaves, large values), and POSIX ACLs come out as `system.posix_acl_access` and `system.posix_acl_default`, as Linux shows them. A volume with a realtime section keeps its realtime files on a second device: `mount_with_realtime(data, Some(rt))` reads them (holes, unwritten extents and extents across the device all read as the kernel shows them); `mount` alone reads every other file and refuses a realtime file by name. Not supported: writing such a volume, the free-space map, and the metadata directory feature of the newest kernels. Lookups scan the directory rather than using the hash index.
 
 Writing is refused, with the reason, for: version 4 volumes, quotas, a realtime section, an external log, features the writer does not know, volumes without file types or with case-insensitive names, and a log that holds changes only Linux can replay (mount it on Linux once). A folder block stored in pieces, a file with more hard links or attributes than one leaf block holds (about a hundred links), and a change too large for the log are refused for that operation. Holes and compression in new files are not written. File data is written once, to free blocks; blocks shared by reflink are never written in place.
 
@@ -166,5 +166,5 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 Limits and unsupported features:
 
 - Writing opens version 5 volumes without quotas, a realtime section or an external log; the others stay read-only.
-- Realtime files, the free-space map and the metadata directory feature of the newest kernels are not supported.
+- Realtime files are read when the volume is opened with its realtime device (`mount_with_realtime`; without it they are refused by name) and have no extents to report; the free-space map and the metadata directory feature of the newest kernels are not supported.
 <!-- /capabilities:xfs -->

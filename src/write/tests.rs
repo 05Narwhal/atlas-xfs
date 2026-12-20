@@ -718,7 +718,15 @@ fn volumes_the_writer_cannot_keep_right_are_refused() {
     assert!(refused(Space::open(Overlay::new(load("v4_tiny")))));
     // Quota flags, a realtime section, unknown features, a log feature.
     assert!(refused(with_super(176, &[0, 4])));
-    assert!(refused(with_super(16, &[0, 0, 0, 0, 0, 0, 1, 0])));
+    // (256 blocks of one-block extents: the reader's own check of the
+    // realtime size passes, so it is the writer that refuses.)
+    let error = with_super(16, &[0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0])
+        .map(|_| ())
+        .expect_err("a realtime section");
+    assert!(
+        matches!(&error, Error::ReadOnly { reason } if reason.contains("realtime")),
+        "{error}"
+    );
     assert!(refused(with_super(212, &0x8000_000fu32.to_be_bytes())));
     assert!(refused(with_super(216, &0x8000_00ebu32.to_be_bytes())));
     assert!(refused(with_super(220, &1u32.to_be_bytes())));

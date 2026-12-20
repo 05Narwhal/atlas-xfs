@@ -28,6 +28,11 @@ pub fn volumes() -> Vec<(&'static str, Vec<u8>)> {
             super::test_image::load_packed(include_bytes!("fixtures/x_attr5.pack.zst"))
                 .head(MAX_SEED),
         ),
+        (
+            "xfs-v5-realtime",
+            super::test_image::load_packed(include_bytes!("fixtures/rt_data.pack.zst"))
+                .head(MAX_SEED),
+        ),
     ]
 }
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reading: `mount_with_realtime(data, rt)` opens a volume with a realtime section together with its realtime device; realtime files read through it (made by the kernel with `mkfs.xfs -r rtdev=` and `chattr +r`; `xfs_repair -n` clean). `mount` alone still opens such a volume and refuses a realtime file by name (before, every realtime file was refused). `Xfs::realtime_bytes` and `realtime_attached` say what a volume needs. A realtime file has no `extents` (they are not places on the data device). The superblock's realtime size must add up (`rblocks = rextents * rextsize`), a realtime flag on a volume without a realtime section or on anything but a regular file is refused, and an extent past the end of the realtime section is refused.
+
 - Reading: version 5 blocks are checked against where they are and which volume they belong to, not only by checksum: inodes, extent B-tree blocks, remote symbolic link blocks, folder data blocks, attribute blocks and remote attribute value blocks must carry the volume's UUID (its `meta_uuid` after a UUID change), and every block but the inode its own disk address.
 - `mount` reads extended attributes and POSIX ACLs (`xattrs`, `read_xattr`), version 4 and 5. A value longer than the caller takes is refused, never cut.
 - `mount` reports the volume's log in `VolumeInfo::journal` and takes in, in memory, an unclosed log this crate wrote. A log the kernel wrote is reported as `NotReplayed`.

@@ -15,10 +15,14 @@
 //! may show the state before its last changes. Extended attributes are read in
 //! every form, POSIX ACLs in the form Linux shows them.
 //!
-//! Not supported by [`mount`]: realtime files, the free-space map (so no
-//! shading on the disk strip), the metadata directory feature of the newest
-//! kernels, and names that the hash index would find faster (lookups scan the
-//! directory).
+//! A volume with a realtime section keeps the data of its realtime files on a
+//! second device: open both with [`mount_with_realtime`]. [`mount`] alone
+//! reads every other file and refuses a realtime file by name.
+//!
+//! Not supported: writing a volume with a realtime section, the free-space
+//! map (so no shading on the disk strip), the metadata directory feature of
+//! the newest kernels, and names that the hash index would find faster
+//! (lookups scan the directory).
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -103,6 +107,8 @@ pub mod fuzz_seeds;
 pub mod test_image;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_realtime;
 
 use dir::{DirWalker, Step};
 use inode::{Core, Run};
@@ -171,6 +177,9 @@ pub(crate) fn bad_crc(structure: &'static str, at: u64) -> Error {
 /// What every handle, folder stream and open file shares.
 struct Inner {
     source: Arc<dyn BlockSource>,
+    /// The realtime device, when the volume has a realtime section and the
+    /// caller gave it.
+    rt: Option<Arc<dyn BlockSource>>,
     geo: Geometry,
     /// Where symbolic links were found, so a link to a folder can be followed
     /// from the folder it sits in.
@@ -188,17 +197,48 @@ pub struct Xfs {
 const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = assert_send_sync::<Xfs>();
 
-/// Mounts the volume in `source`.
+/// Mounts the volume in `source`. A volume with a realtime section mounts too,
+/// but its realtime files do not open (see [`mount_with_realtime`]).
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Xfs> {
+    mount_with_realtime(source, None)
+}
+
+/// Mounts the volume in `source` with the device that holds its realtime
+/// section, the second device `mkfs.xfs -r rtdev=` makes. `realtime` is
+/// refused when the volume has no realtime section or when the device is
+/// smaller than the section the superblock describes; `None` is [`mount`].
+/// The realtime device is only read.
+pub fn mount_with_realtime(
+    source: Arc<dyn BlockSource>,
+    realtime: Option<Arc<dyn BlockSource>>,
+) -> Result<Xfs> {
     let want = usize::try_from(source.len().min(4096)).unwrap_or(4096);
     let mut head = vec![0u8; want];
     source.read_at(0, &mut head)?;
     let sb = Superblock::parse(&head)?;
+    if let Some(rt) = &realtime {
+        if sb.geo.rt_blocks == 0 {
+            return Err(other(
+                "a realtime device was given for a volume without one",
+            ));
+        }
+        // The superblock check keeps this product inside a u64.
+        let need = sb.geo.rt_blocks.saturating_mul(sb.geo.block_size);
+        if rt.len() < need {
+            return Err(out_of_range(
+                "realtime device bytes",
+                rt.len(),
+                "sb_rblocks bytes",
+                need,
+            ));
+        }
+    }
     // The log: the volume's own unclosed log is taken in, in memory; one only
     // Linux can replay is reported, and the volume reads as it is.
     let (source, journal) = write::replay::open(source, &head, sb.geo.v5);
     let inner = Inner {
         source,
+        rt: realtime,
         geo: sb.geo.clone(),
         parents: Mutex::new(HashMap::new()),
     };
@@ -416,6 +456,23 @@ impl Xfs {
         Ok(self.inner.node_core(node.0, &mut buf)?.nlink)
     }
 
+    /// The bytes the volume's realtime section takes on its own device, or
+    /// `None` when the volume has no realtime section. Open such a volume
+    /// with [`mount_with_realtime`] to read its realtime files.
+    pub fn realtime_bytes(&self) -> Option<u64> {
+        (self.inner.geo.rt_blocks != 0).then(|| {
+            self.inner
+                .geo
+                .rt_blocks
+                .saturating_mul(self.inner.geo.block_size)
+        })
+    }
+
+    /// True when the realtime device was given to [`mount_with_realtime`].
+    pub fn realtime_attached(&self) -> bool {
+        self.inner.rt.is_some()
+    }
+
     /// True when the volume's directory names compare without regard to
     /// ASCII case.
     pub fn case_insensitive(&self) -> bool {
@@ -627,6 +684,13 @@ impl FileSystem for Xfs {
             _ => return Err(Error::NoSuchStream { node: node.0 }),
         }
         let runs = self.inner.load_runs(&core, &buf)?;
+        // The extents say places on the volume's data device: the blocks of
+        // a realtime file are on another one.
+        if runs.iter().any(|r| r.rt) {
+            return Err(Error::Unsupported(
+                "extents on the realtime device of an XFS volume".into(),
+            ));
+        }
         let mut out: Vec<Extent> = Vec::with_capacity(runs.len().min(4096));
         for run in &runs {
             let offset = self.inner.geo.block_offset(run.start)?;

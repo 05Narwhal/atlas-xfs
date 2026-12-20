@@ -45,7 +45,35 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut budget = MAX_ENTRIES;
     walk(&volume, root, 0, &mut budget);
+    // The same volume with a realtime device (a volume without a realtime
+    // section refuses one): realtime files read from it, by hostile extents.
+    let source: Arc<dyn BlockSource> = Arc::new(MemSource::new(data));
+    if let Ok(volume) = xfs::mount_with_realtime(source, Some(Arc::new(RtDevice))) {
+        let mut budget = MAX_ENTRIES;
+        walk(&volume, volume.root(), 0, &mut budget);
+    }
 });
+
+/// A realtime device of 1 GiB that holds a pattern.
+struct RtDevice;
+
+impl BlockSource for RtDevice {
+    fn len(&self) -> u64 {
+        1 << 30
+    }
+
+    fn sector_size(&self) -> u32 {
+        512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> atlas_fs_core::error::Result<()> {
+        atlas_fs_core::io::block::check_range(offset, buf.len(), self.len())?;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (offset.wrapping_add(i as u64) % 251) as u8;
+        }
+        Ok(())
+    }
+}
 
 fn walk(volume: &xfs::Xfs, dir: NodeId, depth: usize, budget: &mut usize) {
     let Ok(mut stream) = volume.read_dir(dir) else {

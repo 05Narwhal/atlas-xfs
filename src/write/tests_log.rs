@@ -244,3 +244,21 @@ fn logs_closed_by_a_real_unmount_are_clean() {
         }
     }
 }
+
+/// A volume with a realtime section is never written: the mount is refused
+/// and not one byte changes (the reader reads it, with the realtime device).
+#[test]
+fn a_volume_with_a_realtime_section_is_refused_for_writing_and_left_untouched() {
+    use crate::test_image::load_packed;
+    use atlas_fs_core::error::Error;
+
+    let image =
+        super::tests::Overlay::new(load_packed(include_bytes!("../fixtures/rt_data.pack.zst")));
+    let before = image.copy();
+    let target: Arc<dyn BlockTarget> = image.clone();
+    match super::mount::mount_writable(target, super::mount::WriteOptions::default()) {
+        Err(Error::ReadOnly { reason }) => assert!(reason.contains("realtime"), "{reason}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(image.changed_since(&before).is_empty());
+}

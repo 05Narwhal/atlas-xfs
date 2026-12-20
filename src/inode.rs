@@ -275,13 +275,16 @@ pub(super) fn parse_core(geo: &Geometry, ino: u64, buf: &[u8]) -> Result<Core> {
 }
 
 /// One extent: `count` blocks of the file from block `off`, on disk from
-/// block `start` (an AG number and a block in it, packed).
+/// block `start` (an AG number and a block in it, packed; on the realtime
+/// device, a plain block number).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Run {
     pub off: u64,
     pub start: u64,
     pub count: u64,
     pub unwritten: bool,
+    /// The blocks are on the realtime device, not the data device.
+    pub rt: bool,
 }
 
 fn decode_run(rec: &[u8]) -> Result<Run> {
@@ -292,6 +295,7 @@ fn decode_run(rec: &[u8]) -> Result<Run> {
         start: ((l0 & 0x1FF) << 43) | (l1 >> 21),
         count: l1 & 0x1F_FFFF,
         unwritten: l0 >> 63 != 0,
+        rt: false,
     })
 }
 
@@ -300,6 +304,9 @@ struct Collector<'g> {
     geo: &'g Geometry,
     out: Vec<Run>,
     next_off: u64,
+    /// The extents are blocks of the realtime device (the data fork of a
+    /// realtime file), numbered from its start.
+    rt: bool,
 }
 
 impl Collector<'_> {
@@ -307,14 +314,25 @@ impl Collector<'_> {
         if self.out.len() >= MAX_EXTENTS {
             return Err(limit("extents of a file", MAX_EXTENTS as u64));
         }
-        let run = decode_run(rec)?;
+        let mut run = decode_run(rec)?;
+        run.rt = self.rt;
         if run.count == 0 {
             return Err(invalid("br_blockcount", 0));
         }
         if run.off < self.next_off {
             return Err(invalid("br_startoff", run.off));
         }
-        if !self.geo.extent_ok(run.start, run.count) {
+        if self.rt {
+            // start < 2^52 and count < 2^21.
+            if run.start.saturating_add(run.count) > self.geo.rt_blocks {
+                return Err(out_of_range(
+                    "br_startblock",
+                    run.start,
+                    "realtime blocks",
+                    self.geo.rt_blocks,
+                ));
+            }
+        } else if !self.geo.extent_ok(run.start, run.count) {
             return Err(out_of_range(
                 "br_startblock",
                 run.start,
@@ -349,10 +367,21 @@ impl Inner {
     /// The extent map of the data fork of `core` (whose inode buffer is
     /// `ibuf`), in file order. Empty for forks that hold no extents.
     pub(super) fn load_runs(&self, core: &Core, ibuf: &[u8]) -> Result<Vec<Run>> {
-        if core.flags & DIFLAG_REALTIME != 0 {
-            return Err(Error::Unsupported("XFS realtime files".into()));
+        let rt = core.flags & DIFLAG_REALTIME != 0;
+        if rt {
+            // Only a regular file lives on the realtime device, and only a
+            // volume that has a realtime section can have such a file.
+            if core.kind() != NodeKind::File || self.geo.rt_blocks == 0 {
+                return Err(invalid("di_flags", u64::from(core.flags)));
+            }
+            if self.rt.is_none() {
+                return Err(Error::Unsupported(
+                    "an XFS realtime file: open the volume with its realtime device (mount_with_realtime)"
+                        .into(),
+                ));
+            }
         }
-        self.fork_runs(core, core.fork(ibuf)?, core.format, core.nextents)
+        self.fork_runs(core, core.fork(ibuf)?, core.format, core.nextents, rt)
     }
 
     /// The extent map of the attribute fork `fork` of `core`, which is in
@@ -363,14 +392,24 @@ impl Inner {
             3 => Format::Btree,
             other => return Err(invalid("di_aformat", u64::from(other))),
         };
-        self.fork_runs(core, fork, format, core.anextents)
+        self.fork_runs(core, fork, format, core.anextents, false)
     }
 
-    fn fork_runs(&self, core: &Core, fork: &[u8], format: Format, count: u64) -> Result<Vec<Run>> {
+    /// `rt`: the extents are on the realtime device (the B-tree blocks that
+    /// hold them never are).
+    fn fork_runs(
+        &self,
+        core: &Core,
+        fork: &[u8],
+        format: Format,
+        count: u64,
+        rt: bool,
+    ) -> Result<Vec<Run>> {
         let mut runs = Collector {
             geo: &self.geo,
             out: Vec::new(),
             next_off: 0,
+            rt,
         };
         match format {
             Format::Extents => {
@@ -516,7 +555,7 @@ impl Inner {
         let bs = self.geo.block_size;
         let blk = offset.checked_div(bs)?;
         let r = runs.get(runs.partition_point(|r| r.off.saturating_add(r.count) <= blk))?;
-        if r.off > blk || r.unwritten {
+        if r.off > blk || r.unwritten || r.rt {
             return None;
         }
         let fsb = r.start.checked_add(blk.saturating_sub(r.off))?;
@@ -545,6 +584,7 @@ impl Inner {
             // Runs are validated: off + count stays below 2^55.
             let idx = runs.partition_point(|r| r.off.saturating_add(r.count) <= blk);
             let mut physical = None;
+            let mut on_rt = false;
             let avail = match runs.get(idx) {
                 Some(r) if r.off <= blk => {
                     let within = blk.saturating_sub(r.off);
@@ -553,10 +593,20 @@ impl Inner {
                             .start
                             .checked_add(within)
                             .ok_or_else(|| invalid("br_startblock", r.start))?;
+                        on_rt = r.rt;
+                        // A realtime block number is a plain block of its
+                        // device (checked against its size when collected).
+                        let base = if r.rt {
+                            if fsb >= self.geo.rt_blocks {
+                                return Err(invalid("br_startblock", r.start));
+                            }
+                            fsb.checked_mul(bs)
+                                .ok_or_else(|| invalid("br_startblock", r.start))?
+                        } else {
+                            self.geo.block_offset(fsb)?
+                        };
                         physical = Some(
-                            self.geo
-                                .block_offset(fsb)?
-                                .checked_add(inblk)
+                            base.checked_add(inblk)
                                 .ok_or_else(|| invalid("br_startblock", r.start))?,
                         );
                     }
@@ -579,9 +629,16 @@ impl Inner {
             let part = buf
                 .get_mut(done..end)
                 .ok_or_else(|| other("a read length is wrong"))?;
+            let device = if on_rt {
+                self.rt
+                    .as_ref()
+                    .ok_or_else(|| other("a realtime file has no realtime device"))?
+            } else {
+                &self.source
+            };
             match physical {
-                Some(at) if n >= BULK_BYTES => self.source.read_bulk(at, part)?,
-                Some(at) => self.source.read_at(at, part)?,
+                Some(at) if n >= BULK_BYTES => device.read_bulk(at, part)?,
+                Some(at) => device.read_at(at, part)?,
                 None if strict => {
                     return Err(Corruption::new(
                         "XFS file",

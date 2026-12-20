@@ -67,6 +67,9 @@ pub(super) struct Geometry {
     pub ag_blocks: u64,
     pub ag_count: u64,
     pub data_blocks: u64,
+    /// Blocks of the realtime section, on a device of its own (0 when the
+    /// volume has none).
+    pub rt_blocks: u64,
     pub dir_blk_log: u8,
     pub root_ino: u64,
     pub v5: bool,
@@ -217,9 +220,12 @@ impl Superblock {
         }
         let block_size = u64::from(be32(buf, 4)?);
         let data_blocks = be64(buf, 8)?;
+        let rt_blocks = be64(buf, 16)?;
+        let rt_extents = be64(buf, 24)?;
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(slice(buf, 32, 16)?);
         let root_ino = be64(buf, 56)?;
+        let rt_extent_blocks = u64::from(be32(buf, 80)?);
         let ag_blocks = u64::from(be32(buf, 84)?);
         let ag_count = u64::from(be32(buf, 88)?);
         let version_num = be16(buf, 100)?;
@@ -339,6 +345,15 @@ impl Superblock {
         if data_blocks.checked_mul(block_size).is_none() {
             return Err(invalid("sb_dblocks", data_blocks));
         }
+        // The realtime section is a whole number of its extents, each a
+        // multiple of the block size; its byte size must be a u64.
+        if rt_blocks != 0
+            && (rt_extent_blocks == 0
+                || rt_extents.checked_mul(rt_extent_blocks) != Some(rt_blocks)
+                || rt_blocks.checked_mul(block_size).is_none())
+        {
+            return Err(invalid("sb_rblocks", rt_blocks));
+        }
 
         let geo = Geometry {
             block_size,
@@ -348,6 +363,7 @@ impl Superblock {
             ag_blocks,
             ag_count,
             data_blocks,
+            rt_blocks,
             dir_blk_log,
             root_ino,
             v5,
