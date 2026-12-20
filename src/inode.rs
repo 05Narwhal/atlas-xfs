@@ -376,7 +376,7 @@ impl Inner {
             }
             if self.rt.is_none() {
                 return Err(Error::Unsupported(
-                    "an XFS realtime file: open the volume with its realtime device (mount_with_realtime)"
+                    "the data of this file is on the volume's realtime device, which was not opened"
                         .into(),
                 ));
             }

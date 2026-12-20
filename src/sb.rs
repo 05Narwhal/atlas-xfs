@@ -345,11 +345,13 @@ impl Superblock {
         if data_blocks.checked_mul(block_size).is_none() {
             return Err(invalid("sb_dblocks", data_blocks));
         }
-        // The realtime section is a whole number of its extents, each a
-        // multiple of the block size; its byte size must be a u64.
+        // The realtime section holds as many whole extents as fit its blocks
+        // (a last partial extent is allowed: `rblocks` need not be a multiple
+        // of `rextsize`, as mkfs and growfs leave it); its byte size must be
+        // a u64.
         if rt_blocks != 0
             && (rt_extent_blocks == 0
-                || rt_extents.checked_mul(rt_extent_blocks) != Some(rt_blocks)
+                || rt_blocks.checked_div(rt_extent_blocks) != Some(rt_extents)
                 || rt_blocks.checked_mul(block_size).is_none())
         {
             return Err(invalid("sb_rblocks", rt_blocks));

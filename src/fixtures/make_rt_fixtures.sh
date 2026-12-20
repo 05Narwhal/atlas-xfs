@@ -38,6 +38,6 @@ python3 "$here/pack.py" data.img data.pack
 python3 "$here/pack.py" rt.img rt.pack --raw
 zstd -19 -q -f data.pack -o "$out/rt_data.pack.zst"
 zstd -19 -q -f rt.pack -o "$out/rt_dev.pack.zst"
-cp data.img rt.img "$(dirname "$sums")/"
+[ "$sums" = /dev/null ] || cp data.img rt.img "$(dirname "$sums")/"
 cd /
 rm -rf "$work"

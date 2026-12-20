@@ -15,6 +15,7 @@ const XFS_READ: &[Cell] = &[
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
         Cell::new(F::Acls, L::GeneratedImages)
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
+        Cell::new(F::MultiDevice, L::GeneratedImages).proof("test:realtime_files_read_through_the_realtime_device").note("a volume with a realtime section keeps its realtime files on a second device: mount_with_realtime reads them (holes and unwritten extents too); without it the volume mounts and those files are refused by name"),
         Cell::new(F::Compression, L::NotApplicable),
         Cell::new(F::Encryption, L::NotApplicable).note("XFS has no encryption feature; an encrypted volume is a layer below it (LUKS)"),
 ];
@@ -43,6 +44,7 @@ const XFS_WRITE: &[Cell] = &[
         .proof("release:XFS")
         .note("144 kernel-replayed cut images"),
     Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
+    Cell::new(F::MultiDevice, L::NotSupported).proof("test:a_volume_with_a_realtime_section_is_refused_for_writing_and_left_untouched").note("a volume with a realtime section is never written"),
     Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
 ];
 

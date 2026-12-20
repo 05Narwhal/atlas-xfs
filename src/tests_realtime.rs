@@ -99,7 +99,7 @@ fn without_its_realtime_device_the_other_files_read_and_a_realtime_file_is_refus
     for name in ["pat.bin", "small.txt", "sparse.bin"] {
         match fs.open(node(&fs, name), Stream::Data) {
             Err(Error::Unsupported(why)) => {
-                assert!(why.contains("mount_with_realtime"), "{why}")
+                assert!(why.contains("realtime device"), "{why}")
             }
             other => panic!("{name}: {:?}", other.map(|_| ())),
         }
@@ -136,8 +136,15 @@ fn a_wrong_realtime_device_is_refused() {
         patches: Vec::new(),
         len: (64 << 20) - 4096,
     });
-    assert!(mount_with_realtime(data(), Some(short)).is_err());
-    assert!(mount_with_realtime(load("v5_main"), Some(device())).is_err());
+    for (volume, device) in [
+        (data(), short as Arc<dyn BlockSource>),
+        (load("v5_main"), device()),
+    ] {
+        assert!(matches!(
+            mount_with_realtime(volume, Some(device)),
+            Err(Error::Unsupported(_))
+        ));
+    }
     assert!(mount_with_realtime(load("v5_main"), None).is_ok());
 }
 
@@ -187,4 +194,19 @@ fn hostile_realtime_metadata_is_refused() {
         .map(|_| ())
         .expect_err("a size that does not add up");
     assert!(error.to_string().contains("sb_rblocks"), "{error}");
+}
+
+/// mkfs leaves a realtime section that is not a whole number of extents
+/// (rblocks 16385 for extents of 4 blocks on a 64 MiB + 4 KiB device) and the
+/// kernel mounts it: the volume mounts and reads here, not refused as damaged.
+#[test]
+fn a_realtime_section_that_ends_in_a_partial_extent_still_mounts() {
+    let odd = Arc::new(Patched {
+        base: data(),
+        patches: retag(&data(), 0, 512, 224, &[(22, &[0x40, 0x03])]),
+        len: data().len(),
+    });
+    let fs = mount(odd).unwrap();
+    assert_eq!(fs.realtime_bytes(), Some(16387 * 4096));
+    assert_eq!(read_all(&fs, "plain.txt"), b"plain data\n");
 }

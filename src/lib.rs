@@ -218,18 +218,19 @@ pub fn mount_with_realtime(
     let sb = Superblock::parse(&head)?;
     if let Some(rt) = &realtime {
         if sb.geo.rt_blocks == 0 {
-            return Err(other(
-                "a realtime device was given for a volume without one",
+            return Err(Error::Unsupported(
+                "a realtime device was given for a volume that has none".into(),
             ));
         }
         // The superblock check keeps this product inside a u64.
         let need = sb.geo.rt_blocks.saturating_mul(sb.geo.block_size);
         if rt.len() < need {
-            return Err(out_of_range(
-                "realtime device bytes",
-                rt.len(),
-                "sb_rblocks bytes",
-                need,
+            return Err(Error::Unsupported(
+                format!(
+                    "the realtime device holds {} bytes, the volume's realtime section needs {need}",
+                    rt.len()
+                )
+                .into(),
             ));
         }
     }
