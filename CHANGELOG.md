@@ -4,6 +4,7 @@
 
 - `mount` reads extended attributes and POSIX ACLs (`xattrs`, `read_xattr`), version 4 and 5. A value longer than the caller takes is refused, never cut.
 - `mount` reports the volume's log in `VolumeInfo::journal` and takes in, in memory, an unclosed log this crate wrote. A log the kernel wrote is reported as `NotReplayed`.
+- Writing: POSIX ACLs are set and removed as `system.posix_acl_access` and `_default`; the mode follows an access list and `chmod` updates it. The writable mount shows them under those names, as the reader does, and refuses XFS's own `trusted.SGI_ACL_*` names (before, it showed and wrote the raw form).
 - Fixed: the writable mount's `read_xattr` cut a value longer than `max` to `max` bytes; it is refused now, as on every other format.
 - Writing: a log record that fails its checksum before the head of the log is now refused (`ReadOnly`) and the volume is left untouched; before, a damaged log was closed over.
 - Tests: a log only Linux can replay is refused for writing; logs closed by a real unmount read as clean (version 4 and 5, 512 B and 4 KiB blocks, log stripe).

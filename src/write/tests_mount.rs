@@ -811,3 +811,202 @@ fn a_value_longer_than_asked_for_is_refused_by_the_writable_mount() {
         );
     }
 }
+
+/// An ACL in the form programs see: (tag, permission, id).
+fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut v = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    v
+}
+
+const NONE: u32 = u32::MAX;
+const ACCESS: &str = "system.posix_acl_access";
+const DEFAULT: &str = "system.posix_acl_default";
+
+/// Owner rw, user 1000 rwx, group r, mask rx, others nothing.
+fn named_acl() -> Vec<u8> {
+    posix_acl(&[
+        (0x01, 6, NONE),
+        (0x02, 7, 1000),
+        (0x04, 4, NONE),
+        (0x10, 5, NONE),
+        (0x20, 0, NONE),
+    ])
+}
+
+fn put(fs: &XfsWrite, node: NodeId, name: &str, value: &[u8]) -> Result<()> {
+    fs.write_xattr(node, name, &mut &value[..], value.len() as u64, &mut go)
+}
+
+fn mode_of(fs: &XfsWrite, node: NodeId) -> u16 {
+    fs.metadata(node).unwrap().owner.unwrap().mode & 0o7777
+}
+
+fn child(fs: &XfsWrite, name: &str) -> NodeId {
+    fs.lookup(fs.root(), name).unwrap().unwrap()
+}
+
+/// The writable mount shows the kernel's ACLs as the reader does, under the
+/// Linux names, never under XFS's own, which it also refuses to write.
+#[test]
+fn the_writable_mount_shows_kernel_acls_under_their_linux_names() {
+    let image = Overlay::new(crate::test_image::load_packed(include_bytes!(
+        "../fixtures/x_attr5.pack.zst"
+    )));
+    let fs = open(image.clone());
+    let file = child(&fs, "acl.txt");
+    let names: Vec<_> = fs.xattrs(file).unwrap();
+    assert_eq!(
+        names.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+        [ACCESS]
+    );
+    let read = crate::mount(image.clone()).unwrap();
+    let value = fs.read_xattr(file, ACCESS, 1 << 16).unwrap().unwrap();
+    assert_eq!(value.len() as u64, names[0].size);
+    assert_eq!(Some(value), read.read_xattr(file, ACCESS, 1 << 16).unwrap());
+    for name in ["trusted.SGI_ACL_FILE", "trusted.SGI_ACL_DEFAULT"] {
+        assert_eq!(fs.read_xattr(file, name, 1 << 16).unwrap(), None);
+        assert!(
+            matches!(put(&fs, file, name, b"xxxx"), Err(Error::Unsupported(_))),
+            "{name}"
+        );
+        assert!(fs.remove_xattr(file, name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn an_access_list_and_the_mode_stay_in_step() {
+    let image = Overlay::new(fixture("w_default"));
+    let fs = open(image.clone());
+    let times = NewTimes::default();
+    let file = fs
+        .create_file(fs.root(), "f", &mut std::io::empty(), 0, &times, &mut go)
+        .unwrap();
+    let dir = fs.create_dir(fs.root(), "d", &times).unwrap();
+    fs.set_mode(file, 0o4755).unwrap();
+    put(&fs, file, ACCESS, &named_acl()).unwrap();
+    // Owner and others from their entries, the group bits from the mask; the
+    // set-id bit stays.
+    assert_eq!(mode_of(&fs, file), 0o4650);
+    assert_eq!(
+        fs.read_xattr(file, ACCESS, 1 << 16).unwrap(),
+        Some(named_acl())
+    );
+    fs.set_mode(file, 0o741).unwrap();
+    assert_eq!(mode_of(&fs, file), 0o741);
+    assert_eq!(
+        fs.read_xattr(file, ACCESS, 1 << 16).unwrap(),
+        Some(posix_acl(&[
+            (0x01, 7, NONE),
+            (0x02, 7, 1000),
+            (0x04, 4, NONE),
+            (0x10, 4, NONE),
+            (0x20, 1, NONE),
+        ]))
+    );
+    // A list that says no more than the mode is not kept, as on Linux.
+    let minimal = posix_acl(&[(0x01, 6, NONE), (0x04, 0, NONE), (0x20, 4, NONE)]);
+    put(&fs, file, ACCESS, &minimal).unwrap();
+    assert_eq!(mode_of(&fs, file), 0o604);
+    assert_eq!(fs.read_xattr(file, ACCESS, 1 << 16).unwrap(), None);
+    // A default list is a folder's, kept even when minimal, and leaves the
+    // mode alone.
+    let before = mode_of(&fs, dir);
+    put(&fs, dir, DEFAULT, &minimal).unwrap();
+    assert_eq!(mode_of(&fs, dir), before);
+    assert_eq!(
+        fs.read_xattr(dir, DEFAULT, 1 << 16).unwrap(),
+        Some(minimal.clone())
+    );
+    fs.remove_xattr(dir, DEFAULT).unwrap();
+    assert_eq!(fs.read_xattr(dir, DEFAULT, 1 << 16).unwrap(), None);
+
+    let link = fs
+        .create_link(
+            fs.root(),
+            "l",
+            "f",
+            LinkKind::Symlink { directory: false },
+            &times,
+        )
+        .unwrap();
+    assert!(put(&fs, link, ACCESS, &named_acl()).is_err());
+    assert!(put(&fs, file, DEFAULT, &named_acl()).is_err());
+    let no_mask = posix_acl(&[
+        (0x01, 6, NONE),
+        (0x02, 7, 1000),
+        (0x04, 4, NONE),
+        (0x20, 0, NONE),
+    ]);
+    let mut cut = named_acl();
+    cut.pop();
+    for bad in [
+        &b"not an acl"[..],
+        &no_mask,
+        &cut,
+        &posix_acl(&[(0x01, 8, NONE), (0x04, 0, NONE), (0x20, 0, NONE)]),
+        &posix_acl(&[(0x04, 0, NONE), (0x01, 6, NONE), (0x20, 0, NONE)]),
+    ] {
+        assert!(put(&fs, file, ACCESS, bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(mode_of(&fs, file), 0o604);
+    assert_clean(&fs, "acls");
+}
+
+/// A cut at every write of setting a list, and of a `chmod` over it, leaves
+/// the mode and the list both old or both new.
+#[test]
+fn cuts_leave_the_access_list_and_the_mode_together() {
+    let base = Overlay::new(fixture("w_default"));
+    {
+        let fs = open(base.clone());
+        fs.create_file(
+            fs.root(),
+            "f",
+            &mut std::io::empty(),
+            0,
+            &NewTimes::default(),
+            &mut go,
+        )
+        .unwrap();
+        fs.close().unwrap();
+    }
+    prove("set an access list", &base, &|fs| {
+        put(fs, child(fs, "f"), ACCESS, &named_acl())
+    });
+    {
+        let fs = open(base.clone());
+        put(&fs, child(&fs, "f"), ACCESS, &named_acl()).unwrap();
+        fs.close().unwrap();
+    }
+    prove("chmod over an access list", &base, &|fs| {
+        fs.set_mode(child(fs, "f"), 0o741)
+    });
+}
+
+/// Writes ACLs into the image named by `XFS_ACL_IMAGE` (a copy of `x_attr5`),
+/// for `getfacl`, the kernel and `xfs_repair -n` to judge.
+#[test]
+#[ignore = "writes the image named by XFS_ACL_IMAGE"]
+fn acls_on_an_image() {
+    let path = std::env::var("XFS_ACL_IMAGE").expect("XFS_ACL_IMAGE");
+    let target: Arc<dyn BlockTarget> = Arc::new(
+        atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).expect("the image"),
+    );
+    let fs = open(target);
+    let times = NewTimes::default();
+    let file = fs
+        .create_file(fs.root(), "ours", &mut std::io::empty(), 0, &times, &mut go)
+        .unwrap();
+    put(&fs, file, ACCESS, &named_acl()).unwrap();
+    let dir = fs.create_dir(fs.root(), "ours.d", &times).unwrap();
+    put(&fs, dir, DEFAULT, &named_acl()).unwrap();
+    let kernels = child(&fs, "acl.txt");
+    fs.set_mode(kernels, 0o600).unwrap();
+    assert_clean(&fs, "acls on an image");
+    fs.close().unwrap();
+}

@@ -41,7 +41,11 @@ pub(super) fn slice(buf: &[u8], at: usize, len: usize) -> Result<&[u8]> {
         .ok_or_else(|| other(SHORT))
 }
 
-/// The one little-endian field: a version 5 checksum.
+pub(super) fn le16(buf: &[u8], at: usize) -> Result<u16> {
+    take::<2>(buf, at).map(u16::from_le_bytes)
+}
+
+/// A version 5 checksum, or a field of an ACL as programs write it.
 pub(super) fn le32(buf: &[u8], at: usize) -> Result<u32> {
     take::<4>(buf, at).map(u32::from_le_bytes)
 }

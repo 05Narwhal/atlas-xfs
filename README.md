@@ -15,7 +15,7 @@
 
 Writing (version 5):
 
-- Files and folders: create, overwrite, rename, move, remove; hard links, symbolic links, extended attributes, mode, owner and times.
+- Files and folders: create, overwrite, rename, move, remove; hard links, symbolic links, extended attributes, POSIX ACLs (`system.posix_acl_access` and `_default`, with the mode kept in step; a new file does not inherit its folder's default list), mode, owner and times.
 - **Every operation is one logged transaction** in the volume's own log, which Linux replays after a cut; the writer replays what it logged itself.
 - Reference-counted (reflink) and reverse-mapped volumes, free inode trees, sparse inode chunks, big timestamps, large extent counts and parent pointers are kept right.
 
@@ -148,7 +148,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Read data | generated images (`release:XFS`) | - |
 | Journal | partial (`test:the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own`): the log is looked at on every mount: this crate's own unclosed log is taken in, in memory; a log the kernel wrote is reported (JournalState::NotReplayed) and not applied, so the volume shows the state before its last changes | generated images (`release:XFS`): every operation is one logged transaction; the writer replays what it logged itself |
 | Extended attributes | generated images (`test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them`) | generated images (`release:XFS`) |
-| ACLs | generated images (`test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them`) | - |
+| ACLs | generated images (`test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them`) | generated images (`test:an_access_list_and_the_mode_stay_in_step`): set, removed and followed by chmod; a new file does not inherit its folder's default list |
 | Compression | n/a | n/a |
 | Encryption | n/a: XFS has no encryption feature; an encrypted volume is a layer below it (LUKS) | n/a |
 | Create | - | generated images (`release:XFS`): xfs_repair -n and the kernel mount |

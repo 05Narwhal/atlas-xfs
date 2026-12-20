@@ -37,7 +37,7 @@ use super::bmap::{Ext, MAX_LEN, Mapping, Which};
 use super::dirdata::DirEntry;
 use super::inode::{Fork, Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Time};
 use super::space::{Request, Space};
-use crate::{Xfs, invalid, other};
+use crate::{Xfs, acl, invalid, other};
 
 /// Bytes of file data read from the source and written at once.
 const CHUNK: usize = 4 << 20;
@@ -385,6 +385,17 @@ fn write_data(
     Ok(())
 }
 
+fn is_acl(name: &str) -> bool {
+    name == acl::ACCESS_NAME || name == acl::DEFAULT_NAME
+}
+
+fn stored_len(a: &super::attr::Attr) -> u64 {
+    match &a.value {
+        super::attr::Value::Bytes(v) => v.len() as u64,
+        super::attr::Value::Remote { len, .. } => u64::from(*len),
+    }
+}
+
 /// The namespace and name of the extended attribute `name`.
 fn namespace(name: &str) -> Result<(u8, &[u8])> {
     let (flags, rest) = if let Some(rest) = name.strip_prefix("user.") {
@@ -393,14 +404,22 @@ fn namespace(name: &str) -> Result<(u8, &[u8])> {
         (ROOT, rest)
     } else if let Some(rest) = name.strip_prefix("security.") {
         (SECURE, rest)
-    } else if let Some(rest) = name.strip_prefix("system.posix_acl_") {
-        let _ = rest;
-        return Err(Error::unsupported("access control lists are set on Linux"));
+    } else if name == acl::ACCESS_NAME {
+        return Ok((ROOT, acl::ACCESS));
+    } else if name == acl::DEFAULT_NAME {
+        return Ok((ROOT, acl::DEFAULT));
     } else {
         return Err(Error::unsupported(
             "an XFS attribute is named user., trusted. or security.",
         ));
     };
+    // XFS's own names for ACLs are not the caller's to write: the bytes would
+    // go in unchecked and the mode would not follow.
+    if flags == ROOT && (rest.as_bytes() == acl::ACCESS || rest.as_bytes() == acl::DEFAULT) {
+        return Err(Error::unsupported(
+            "set an access control list as system.posix_acl_access or system.posix_acl_default",
+        ));
+    }
     if rest.is_empty() || rest.len() > 255 || rest.contains('\0') {
         return Err(invalid_name("an attribute name is 1 to 255 bytes"));
     }
@@ -412,6 +431,8 @@ fn namespace(name: &str) -> Result<(u8, &[u8])> {
 fn full_name(flags: u8, name: &[u8]) -> Option<String> {
     let prefix = match flags & !LOCAL {
         0 => "user.",
+        ROOT if name == acl::ACCESS => return Some(acl::ACCESS_NAME.to_owned()),
+        ROOT if name == acl::DEFAULT => return Some(acl::DEFAULT_NAME.to_owned()),
         ROOT => "trusted.",
         SECURE => "security.",
         _ => return None,
@@ -609,11 +630,15 @@ impl FileSystem for XfsWrite {
             Ok(s.attr_list(&item)?
                 .into_iter()
                 .filter_map(|a| {
-                    let size = match &a.value {
-                        super::attr::Value::Bytes(v) => v.len() as u64,
-                        super::attr::Value::Remote { len, .. } => u64::from(*len),
-                    };
-                    full_name(a.flags, &a.name).map(|name| XattrInfo { name, size })
+                    let stored = stored_len(&a);
+                    full_name(a.flags, &a.name).map(|name| {
+                        let size = if is_acl(&name) {
+                            acl::posix_len(stored)
+                        } else {
+                            stored
+                        };
+                        XattrInfo { name, size }
+                    })
                 })
                 .collect())
         })
@@ -629,14 +654,17 @@ impl FileSystem for XfsWrite {
             let Some(a) = found else {
                 return Ok(None);
             };
-            let len = match &a.value {
-                super::attr::Value::Bytes(v) => v.len() as u64,
-                super::attr::Value::Remote { len, .. } => u64::from(*len),
-            };
-            if len > max as u64 {
-                return Err(Error::unsupported(
-                    "an attribute value longer than the caller takes",
-                ));
+            let longer = || Error::unsupported("an attribute value longer than the caller takes");
+            if is_acl(name) {
+                let value = acl::to_posix(&s.attr_value(&item, &a)?)?;
+                return if value.len() > max {
+                    Err(longer())
+                } else {
+                    Ok(Some(value))
+                };
+            }
+            if stored_len(&a) > max as u64 {
+                return Err(longer());
             }
             Ok(Some(s.attr_value(&item, &a)?))
         })
@@ -876,7 +904,29 @@ impl FileSystemWrite for XfsWrite {
         if progress(len).is_break() {
             return Err(stopped());
         }
-        self.touch(id, |s, item| s.attr_set(item, flags, short, &value))
+        if !is_acl(name) {
+            return self.touch(id, |s, item| s.attr_set(item, flags, short, &value));
+        }
+        let stored = acl::from_posix(&value)?;
+        let default = name == acl::DEFAULT_NAME;
+        self.touch(id, |s, item| {
+            if item.mode & S_IFMT == S_IFLNK || (default && !item.is_dir()) {
+                return Err(Error::unsupported(
+                    "a symbolic link has no access control list, and only a folder a default one",
+                ));
+            }
+            if default {
+                return s.attr_set(item, flags, short, &stored.value);
+            }
+            // As Linux does: the mode follows the list, and a list that says
+            // no more than the mode is not kept.
+            item.mode = (item.mode & !0o777) | stored.bits;
+            if stored.minimal {
+                s.attr_remove(item, flags, short, None).map(drop)
+            } else {
+                s.attr_set(item, flags, short, &stored.value)
+            }
+        })
     }
 
     fn remove_xattr(&self, id: NodeId, name: &str) -> Result<()> {
@@ -909,9 +959,16 @@ impl FileSystemWrite for XfsWrite {
 
     fn set_mode(&self, id: NodeId, mode: u32) -> Result<()> {
         let bits = u16::try_from(mode & UnixMeta::PERMISSIONS).unwrap_or(0);
-        self.touch(id, |_, item| {
+        self.touch(id, |s, item| {
             item.mode = (item.mode & S_IFMT) | bits;
-            Ok(())
+            // The access list follows the mode. The reader reads it in every
+            // form, so a file with many attributes and no list keeps working.
+            let Some(mut list) = self.reader.read_xattr(id, acl::ACCESS_NAME, usize::MAX)? else {
+                return Ok(());
+            };
+            acl::chmod(&mut list, bits)?;
+            let stored = acl::from_posix(&list)?;
+            s.attr_set(item, ROOT, acl::ACCESS, &stored.value)
         })
     }
 

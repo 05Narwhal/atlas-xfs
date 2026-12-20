@@ -37,6 +37,26 @@ const MAX_ITEMS: usize = 200;
 
 type Pieces = BTreeMap<u64, [u8; 512]>;
 
+const ACL: &str = "system.posix_acl_access";
+
+/// An access list with one named user, whose permission is `perm`.
+fn acl(perm: u8) -> Vec<u8> {
+    let mut v = 2u32.to_le_bytes().to_vec();
+    let user = u16::from(perm);
+    for (tag, perm, id) in [
+        (1u16, 6u16, u32::MAX),
+        (2, user, 1000),
+        (4, 4, u32::MAX),
+        (0x10, 6, u32::MAX),
+        (0x20, 4, u32::MAX),
+    ] {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    v
+}
+
 /// A volume with its changes, by 512 byte piece.
 struct Overlay {
     base: Arc<Sparse>,
@@ -123,6 +143,8 @@ fn populate(target: Arc<dyn BlockTarget>) -> Result<()> {
     let value = [9u8; 6000];
     fs.write_xattr(f, "user.big", &mut &value[..], 6000, &mut go)?;
     fs.write_xattr(f, "user.small", &mut &value[..10], 10, &mut go)?;
+    let list = acl(6);
+    fs.write_xattr(f, ACL, &mut &list[..], list.len() as u64, &mut go)?;
     fs.link(f, root, "again")?;
     let symlink = LinkKind::Symlink { directory: false };
     fs.create_link(root, "link", &"t/".repeat(400), symlink, &times)?;
@@ -345,12 +367,18 @@ fn operate(fs: &dyn FileSystem, writer: &dyn FileSystemWrite, input: &mut Input<
                 let kind = LinkKind::Symlink { directory: false };
                 writer.create_link(folder(c), &name, &target, kind, &times).map(drop)
             }
+            8 if b % 5 == 0 => {
+                // A list from the input, sometimes one Linux would refuse.
+                let value = acl(c % 9);
+                let attr = if c % 2 == 0 { ACL } else { "system.posix_acl_default" };
+                writer.write_xattr(node, attr, &mut &value[..], value.len() as u64, &mut go)
+            }
             8 => {
                 let value = vec![c; usize::try_from(len % 70_000).unwrap_or(0)];
                 let attr = if b % 2 == 0 { "user.small".to_owned() } else { format!("user.x{b}") };
                 writer.write_xattr(node, &attr, &mut &value[..], value.len() as u64, &mut go)
             }
-            9 => writer.remove_xattr(node, if b % 2 == 0 { "user.small" } else { "user.big" }),
+            9 => writer.remove_xattr(node, ["user.small", "user.big", ACL][usize::from(b) % 3]),
             10 => writer
                 .set_mode(node, u32::from(input.word()))
                 .and_then(|()| writer.set_owner(node, u32::from(b), u32::from(c))),

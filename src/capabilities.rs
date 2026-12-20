@@ -29,6 +29,9 @@ const XFS_WRITE: &[Cell] = &[
     Cell::new(F::HardLinks, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::SymLinks, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::Xattrs, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Acls, L::GeneratedImages)
+        .proof("test:an_access_list_and_the_mode_stay_in_step")
+        .note("set, removed and followed by chmod; a new file does not inherit its folder's default list"),
     Cell::new(F::Metadata, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::Journal, L::GeneratedImages)
         .proof("release:XFS")
