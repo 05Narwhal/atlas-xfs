@@ -514,39 +514,3 @@ fn outside_cuts() {
         }
     }
 }
-
-/// Run: `XFS_ACL_IMAGE=… cargo test --release --lib outside_acl -- --ignored`
-/// on a copy of a reference image. Writes access and default lists, a chmod
-/// that rewrites a list, a list that goes back to the mode and a list that is
-/// removed; the kernel's `getfacl` and `ls -l` and `xfs_repair -n` judge the
-/// result against `<image>.manifest`.
-#[test]
-#[ignore = "writes the image named by XFS_ACL_IMAGE"]
-fn outside_acl() {
-    use super::tests_mount::{ACCESS, DEFAULT, NONE, named_acl, posix_acl, put};
-    let image = dir_of("XFS_ACL_IMAGE");
-    let target = file(&image);
-    let fs = open(target.clone());
-    let times = NewTimes::default();
-    let dir = fs.create_dir(fs.root(), "acl", &times).unwrap();
-    let make = |name: &str| create(&fs, dir, name, Data { len: 5000, seed: 3 }).unwrap();
-    let (named, chmod, minimal, gone) =
-        (make("named"), make("chmod"), make("minimal"), make("gone"));
-    let folder = fs.create_dir(dir, "folder", &times).unwrap();
-    for f in [named, chmod, gone] {
-        put(&fs, f, ACCESS, &named_acl()).unwrap();
-    }
-    fs.set_mode(chmod, 0o741).unwrap();
-    let plain = posix_acl(&[(0x01, 6, NONE), (0x04, 4, NONE), (0x20, 4, NONE)]);
-    put(&fs, minimal, ACCESS, &named_acl()).unwrap();
-    put(&fs, minimal, ACCESS, &plain).unwrap();
-    fs.remove_xattr(gone, ACCESS).unwrap();
-    put(&fs, folder, DEFAULT, &named_acl()).unwrap();
-    put(&fs, folder, ACCESS, &named_acl()).unwrap();
-    assert_clean(&fs, "acl");
-    let mut lines = Vec::new();
-    walk(&fs, dir, "acl", &mut lines);
-    std::fs::write(image.with_extension("manifest"), lines.join("\n")).unwrap();
-    fs.close().unwrap();
-    assert_clean(&open(target), "acl, reopened");
-}

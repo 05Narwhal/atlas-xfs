@@ -813,7 +813,7 @@ fn a_value_longer_than_asked_for_is_refused_by_the_writable_mount() {
 }
 
 /// An ACL in the form programs see: (tag, permission, id).
-pub(super) fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
     let mut v = 2u32.to_le_bytes().to_vec();
     for (tag, perm, id) in entries {
         v.extend(tag.to_le_bytes());
@@ -823,12 +823,12 @@ pub(super) fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
     v
 }
 
-pub(super) const NONE: u32 = u32::MAX;
-pub(super) const ACCESS: &str = "system.posix_acl_access";
-pub(super) const DEFAULT: &str = "system.posix_acl_default";
+const NONE: u32 = u32::MAX;
+const ACCESS: &str = "system.posix_acl_access";
+const DEFAULT: &str = "system.posix_acl_default";
 
 /// Owner rw, user 1000 rwx, group r, mask rx, others nothing.
-pub(super) fn named_acl() -> Vec<u8> {
+fn named_acl() -> Vec<u8> {
     posix_acl(&[
         (0x01, 6, NONE),
         (0x02, 7, 1000),
@@ -838,7 +838,7 @@ pub(super) fn named_acl() -> Vec<u8> {
     ])
 }
 
-pub(super) fn put(fs: &XfsWrite, node: NodeId, name: &str, value: &[u8]) -> Result<()> {
+fn put(fs: &XfsWrite, node: NodeId, name: &str, value: &[u8]) -> Result<()> {
     fs.write_xattr(node, name, &mut &value[..], value.len() as u64, &mut go)
 }
 
