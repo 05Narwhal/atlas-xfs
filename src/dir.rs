@@ -323,6 +323,12 @@ fn load_block(
         if be64(buf, 40)? != ino {
             return Err(invalid("directory block owner", be64(buf, 40)?));
         }
+        if inner.physical(runs, at) != Some(be64(buf, 8)?.saturating_mul(512)) {
+            return Err(invalid("directory block address", be64(buf, 8)?));
+        }
+        if slice(buf, 24, 16)? != geo.meta_uuid {
+            return Err(invalid("directory block uuid", u64::from(be32(buf, 24)?)));
+        }
     }
     let end = if block_form {
         // The tail: the number of leaf entries and of stale ones, with the

@@ -195,6 +195,9 @@ pub(super) fn parse_core(geo: &Geometry, ino: u64, buf: &[u8]) -> Result<Core> {
         if own != ino {
             return Err(invalid("di_ino", own));
         }
+        if slice(buf, 160, 16)? != geo.meta_uuid {
+            return Err(invalid("di_uuid", u64::from(be32(buf, 160)?)));
+        }
         flags2 = be64(buf, 120)?;
     }
     let big = flags2 & DIFLAG2_BIGTIME != 0;
@@ -469,6 +472,13 @@ impl Inner {
                 if be64(&block, 56)? != core.ino {
                     return Err(invalid("bb_owner", be64(&block, 56)?));
                 }
+                let daddr = self.geo.block_offset(fsb)? / 512;
+                if be64(&block, 24)? != daddr {
+                    return Err(invalid("bb_blkno", be64(&block, 24)?));
+                }
+                if slice(&block, 40, 16)? != self.geo.meta_uuid {
+                    return Err(invalid("bb_uuid", u64::from(be32(&block, 40)?)));
+                }
             }
             let found_level = be16(&block, 4)?;
             if found_level != expected {
@@ -498,6 +508,22 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Where the file byte `offset` lies on the volume, if a written extent
+    /// of `runs` maps it.
+    pub(super) fn physical(&self, runs: &[Run], offset: u64) -> Option<u64> {
+        let bs = self.geo.block_size;
+        let blk = offset.checked_div(bs)?;
+        let r = runs.get(runs.partition_point(|r| r.off.saturating_add(r.count) <= blk))?;
+        if r.off > blk || r.unwritten {
+            return None;
+        }
+        let fsb = r.start.checked_add(blk.saturating_sub(r.off))?;
+        self.geo
+            .block_offset(fsb)
+            .ok()?
+            .checked_add(offset.checked_rem(bs)?)
     }
 
     /// Fills `buf` from the file bytes at `offset` described by `runs`.
@@ -608,6 +634,12 @@ impl Inner {
                         }
                         if be64(&block, 32)? != core.ino {
                             return Err(invalid("sl_owner", be64(&block, 32)?));
+                        }
+                        if self.physical(&runs, at) != Some(be64(&block, 40)?.saturating_mul(512)) {
+                            return Err(invalid("sl_blkno", be64(&block, 40)?));
+                        }
+                        if slice(&block, 16, 16)? != self.geo.meta_uuid {
+                            return Err(invalid("sl_uuid", u64::from(be32(&block, 16)?)));
                         }
                         let offset = usize::try_from(be32(&block, 4)?).unwrap_or(usize::MAX);
                         let bytes = usize::try_from(be32(&block, 8)?).unwrap_or(usize::MAX);

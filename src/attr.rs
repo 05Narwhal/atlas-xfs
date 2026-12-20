@@ -200,6 +200,9 @@ impl Inner {
             if be64(out, 48)? != core.ino || be64(out, 16)? != at / 512 {
                 return Err(invalid("attribute block owner", be64(out, 48)?));
             }
+            if slice(out, 32, 16)? != self.geo.meta_uuid {
+                return Err(invalid("attribute block uuid", u64::from(be32(out, 32)?)));
+            }
         }
         Ok(magic)
     }
@@ -299,6 +302,7 @@ impl Inner {
                     || (be32(&buf, 8)? as usize) < want
                     || be64(&buf, 32)? != core.ino
                     || be64(&buf, 40)? != at / 512
+                    || slice(&buf, 16, 16)? != self.geo.meta_uuid
                 {
                     return Err(invalid("a value block of another file", fblock));
                 }

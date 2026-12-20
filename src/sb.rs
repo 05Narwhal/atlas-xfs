@@ -74,6 +74,9 @@ pub(super) struct Geometry {
     pub nrext64: bool,
     /// Directory names compare without regard to ASCII case.
     pub ci: bool,
+    /// The UUID version 5 metadata blocks carry: the superblock's own, or the
+    /// original one when the volume's UUID was changed (`meta_uuid`).
+    pub meta_uuid: [u8; 16],
 }
 
 /// `1 << log`, for a log the superblock checks keep far below 64.
@@ -246,6 +249,7 @@ impl Superblock {
         let mut ftype = false;
         let mut nrext64 = false;
         let mut crc_bad = false;
+        let mut meta_uuid = uuid;
         if v5 {
             if buf.len() < V5_LEN {
                 return Err(truncated(V5_LEN, buf.len()));
@@ -256,6 +260,9 @@ impl Superblock {
                 return Err(Error::Unsupported(
                     format!("XFS incompatible features {unknown:#x}").into(),
                 ));
+            }
+            if incompat & INCOMPAT_META_UUID != 0 {
+                meta_uuid.copy_from_slice(slice(buf, 248, 16)?);
             }
             ftype = incompat & INCOMPAT_FTYPE != 0;
             nrext64 = incompat & INCOMPAT_NREXT64 != 0;
@@ -347,6 +354,7 @@ impl Superblock {
             ftype,
             nrext64,
             ci: version_num & VERSION_BORG != 0,
+            meta_uuid,
         };
         geo.inode_offset(root_ino)?;
         Ok(Self {

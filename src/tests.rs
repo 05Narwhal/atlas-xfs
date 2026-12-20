@@ -577,3 +577,181 @@ fn damaged_attribute_blocks_fail_without_panicking() {
     let error = try_with(patches).expect_err("a loop");
     assert!(error.to_string().contains("loop"), "{error}");
 }
+
+/// The bytes of a block of `base` with `edits` applied and its checksum made
+/// right again, as the xor patches `Patched` takes.
+fn retag(
+    base: &Arc<super::test_image::Sparse>,
+    at: u64,
+    len: usize,
+    crc_at: usize,
+    edits: &[(usize, &[u8])],
+) -> Vec<(u64, u8)> {
+    let mut old = vec![0u8; len];
+    base.read_at(at, &mut old).unwrap();
+    let mut new = old.clone();
+    for (offset, bytes) in edits {
+        new[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+    }
+    let crc = crc::crc32c_zeroed(&new, crc_at).unwrap();
+    new[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+    (0..len)
+        .filter(|&i| old[i] != new[i])
+        .map(|i| (at + i as u64, old[i] ^ new[i]))
+        .collect()
+}
+
+/// The blocks of `base` that start with `magic` and name `owner` at `owner_at`.
+fn blocks_of(
+    base: &Arc<super::test_image::Sparse>,
+    bs: u64,
+    magic: &[u8; 4],
+    owner_at: usize,
+    owner: u64,
+) -> Vec<u64> {
+    let mut found = Vec::new();
+    for (offset, len) in base.spans() {
+        let mut at = offset / bs * bs;
+        while at < offset + len as u64 {
+            let mut head = [0u8; 64];
+            base.read_at(at, &mut head).unwrap();
+            let id = u64::from_be_bytes(head[owner_at..owner_at + 8].try_into().unwrap());
+            if &head[..4] == magic && id == owner {
+                found.push(at);
+            }
+            at += bs;
+        }
+    }
+    found
+}
+
+/// Reads what `node` has: its listing, the start of its data, its attributes.
+fn probe(fs: &Xfs, node: NodeId) -> Result<()> {
+    match fs.metadata(node)?.kind {
+        NodeKind::Directory => {
+            let mut stream = fs.read_dir(node)?;
+            let mut batch = DirBatch::default();
+            loop {
+                batch.clear();
+                if stream.next_batch(&mut batch, 64)? == DirProgress::Done {
+                    break;
+                }
+            }
+        }
+        NodeKind::File | NodeKind::Symlink => {
+            let source = fs.open(node, Stream::Data)?;
+            let mut buf = vec![0u8; usize::try_from(source.len().min(4096)).unwrap()];
+            source.read_at(0, &mut buf)?;
+        }
+        _ => {}
+    }
+    for x in fs.xattrs(node)? {
+        fs.read_xattr(node, &x.name, 1 << 20)?;
+    }
+    Ok(())
+}
+
+/// A version 5 block with a right checksum that belongs to another place, or
+/// to a volume with another UUID, is refused. Each case moves or retags one
+/// block and makes its checksum right again.
+#[test]
+fn metadata_of_another_place_or_volume_is_refused() {
+    let other = [0xABu8; 16];
+    let moved = 1u64.to_be_bytes();
+    for (name, attrs) in [("v5_main", false), ("x_attr5", true)] {
+        let base = if attrs { attr_volume(true) } else { load(name) };
+        let fs = mount(base.clone()).unwrap();
+        let geo = fs.inner.geo.clone();
+        let bs = geo.block_size;
+        let case = |patches: Vec<(u64, u8)>, node: NodeId, want: &str| {
+            let len = base.len();
+            let fs = mount(Arc::new(Patched {
+                base: base.clone(),
+                patches,
+                len,
+            }))
+            .unwrap();
+            let error = probe(&fs, node).expect_err(want);
+            assert!(error.to_string().contains(want), "{name} {want}: {error}");
+        };
+        let mut buf = Vec::new();
+        if !attrs {
+            // The inode itself.
+            let frag = walk_to(&fs, "frag.bin");
+            let at = geo.inode_offset(frag.0).unwrap();
+            let edit = retag(&base, at, geo.inode_size as usize, 100, &[(160, &other)]);
+            case(edit, frag, "di_uuid");
+            // The extent B-tree block of a fragmented file.
+            for block in blocks_of(&base, bs, b"BMA3", 56, frag.0) {
+                let at = block;
+                let edit = retag(&base, at, bs as usize, 64, &[(40, &other)]);
+                case(edit, frag, "bb_uuid");
+                let edit = retag(&base, at, bs as usize, 64, &[(24, &moved)]);
+                case(edit, frag, "bb_blkno");
+            }
+            // The block of a symbolic link that does not fit in its inode.
+            let link = walk_to(&fs, "links/long");
+            let blocks = blocks_of(&base, bs, b"XSLM", 32, link.0);
+            assert!(!blocks.is_empty(), "the remote link block");
+            for at in blocks {
+                case(
+                    retag(&base, at, bs as usize, 12, &[(16, &other)]),
+                    link,
+                    "sl_uuid",
+                );
+                case(
+                    retag(&base, at, bs as usize, 12, &[(40, &moved)]),
+                    link,
+                    "sl_blkno",
+                );
+            }
+            // A folder's data block.
+            let dir = walk_to(&fs, "blk");
+            let core = fs.inner.load_inode(dir.0, &mut buf).unwrap();
+            let runs = fs.inner.load_runs(&core, &buf).unwrap();
+            let at = geo.block_offset(runs[0].start).unwrap();
+            let len = (bs << geo.dir_blk_log) as usize;
+            case(
+                retag(&base, at, len, 4, &[(24, &other)]),
+                dir,
+                "directory block uuid",
+            );
+            case(
+                retag(&base, at, len, 4, &[(8, &moved)]),
+                dir,
+                "directory block address",
+            );
+        } else {
+            // A block of the attribute tree, and a block of a long value.
+            let node = walk_to(&fs, "node");
+            let core = fs.inner.node_core(node.0, &mut buf).unwrap();
+            let fork = core.attr_fork(&buf).unwrap().unwrap();
+            let runs = fs.inner.load_attr_runs(&core, fork).unwrap();
+            let at = geo.block_offset(runs[0].start).unwrap();
+            case(
+                retag(&base, at, bs as usize, 12, &[(32, &other)]),
+                node,
+                "attribute block uuid",
+            );
+            let mut tried = 0;
+            for (offset, len) in base.spans() {
+                let mut at = offset / bs * bs;
+                while at < offset + len as u64 {
+                    let mut head = [0u8; 40];
+                    base.read_at(at, &mut head).unwrap();
+                    if &head[..4] == b"XARM" {
+                        let owner = NodeId(u64::from_be_bytes(head[32..40].try_into().unwrap()));
+                        case(
+                            retag(&base, at, bs as usize, 12, &[(16, &other)]),
+                            owner,
+                            "value block",
+                        );
+                        tried += 1;
+                    }
+                    at += bs;
+                }
+            }
+            assert!(tried > 0, "a long attribute value");
+        }
+    }
+}
