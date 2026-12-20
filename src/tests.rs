@@ -682,7 +682,9 @@ fn metadata_of_another_place_or_volume_is_refused() {
             let edit = retag(&base, at, geo.inode_size as usize, 100, &[(160, &other)]);
             case(edit, frag, "di_uuid");
             // The extent B-tree block of a fragmented file.
-            for block in blocks_of(&base, bs, b"BMA3", 56, frag.0) {
+            let tree = blocks_of(&base, bs, b"BMA3", 56, frag.0);
+            assert!(!tree.is_empty(), "the extent tree block");
+            for block in tree {
                 let at = block;
                 let edit = retag(&base, at, bs as usize, 64, &[(40, &other)]);
                 case(edit, frag, "bb_uuid");
@@ -754,4 +756,30 @@ fn metadata_of_another_place_or_volume_is_refused() {
             assert!(tried > 0, "a long attribute value");
         }
     }
+}
+
+/// A volume whose UUID was changed after mkfs (`xfs_admin -U generate`): its
+/// blocks keep the old UUID, which the superblock names as `meta_uuid`.
+#[test]
+fn a_volume_with_a_changed_uuid_reads_with_its_meta_uuid() {
+    let base = super::test_image::load_packed(include_bytes!("fixtures/x_uuid5.pack.zst"));
+    let fs = mount(base.clone()).unwrap();
+    // The volume's own UUID is 17abc0a7-..., its blocks still carry the one mkfs made.
+    let made = [
+        0xb5, 0x13, 0x3a, 0x2d, 0xf4, 0x75, 0x42, 0x25, 0x9d, 0xea, 0x8e, 0x6b, 0x71, 0x27, 0xb2,
+        0xd9,
+    ];
+    assert_eq!(fs.inner.geo.meta_uuid, made);
+    let mut visited = 0;
+    for (name, node, kind, ..) in list(&fs, fs.root()) {
+        probe(&fs, node).unwrap_or_else(|e| panic!("{name}: {e}"));
+        visited += 1;
+        if kind == NodeKind::Directory {
+            for entry in list(&fs, node) {
+                probe(&fs, entry.1).unwrap_or_else(|e| panic!("{name}/{}: {e}", entry.0));
+                visited += 1;
+            }
+        }
+    }
+    assert!(visited >= 6, "{visited}");
 }

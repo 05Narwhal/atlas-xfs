@@ -1010,3 +1010,43 @@ fn acls_on_an_image() {
     assert_clean(&fs, "acls on an image");
     fs.close().unwrap();
 }
+
+/// A volume whose UUID was changed after mkfs keeps its old UUID in every
+/// block: what the writer adds carries it too, and the reader takes it back.
+#[test]
+fn a_volume_with_a_changed_uuid_is_written_with_its_meta_uuid() {
+    let image = Overlay::new(crate::test_image::load_packed(include_bytes!(
+        "../fixtures/x_uuid5.pack.zst"
+    )));
+    let fs = open(image.clone());
+    let times = NewTimes::default();
+    let dir = fs.create_dir(fs.root(), "added", &times).unwrap();
+    let file = create(
+        &fs,
+        dir,
+        "f",
+        Data {
+            len: 70_000,
+            seed: 4,
+        },
+    )
+    .unwrap();
+    put(&fs, file, "user.big", &[7u8; 9000]).unwrap();
+    put(&fs, file, ACCESS, &named_acl()).unwrap();
+    assert!(fs.check().unwrap().is_clean());
+    fs.close().unwrap();
+    let read = crate::mount(image).unwrap();
+    let found = read.lookup(read.lookup(read.root(), "added").unwrap().unwrap(), "f");
+    let found = found.unwrap().unwrap();
+    assert_eq!(
+        read.read_xattr(found, "user.big", 1 << 16)
+            .unwrap()
+            .unwrap()
+            .len(),
+        9000
+    );
+    assert_eq!(
+        read.read_xattr(found, ACCESS, 1 << 16).unwrap(),
+        Some(named_acl())
+    );
+}
