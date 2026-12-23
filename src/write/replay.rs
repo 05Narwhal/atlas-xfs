@@ -100,16 +100,21 @@ fn reason(e: &Error) -> String {
     }
 }
 
+/// The volume to read, what the log holds, and the sequence number of the
+/// last record taken in (0 when none is).
+pub(crate) type Opened = (Arc<dyn BlockSource>, JournalState, u64);
+
 /// What the log of the volume in `source` holds, and the volume to read:
-/// `source` itself, or with its own unclosed log laid over it. `head` holds
-/// the first 4096 bytes of the volume, `v5` says which kind it is.
-pub(crate) fn open(
-    source: Arc<dyn BlockSource>,
-    head: &[u8],
-    v5: bool,
-) -> (Arc<dyn BlockSource>, JournalState) {
-    let not_replayed =
-        |source, e: &Error| (source, JournalState::NotReplayed { reason: reason(e) });
+/// `source` itself, or with its unclosed log laid over it. `head` holds the
+/// first 4096 bytes of the volume, `v5` says which kind it is.
+pub(crate) fn open(source: Arc<dyn BlockSource>, head: &[u8], v5: bool) -> Opened {
+    let not_replayed = |source, e: &Error| {
+        (
+            source,
+            JournalState::NotReplayed { reason: reason(e) },
+            0u64,
+        )
+    };
     let external = be32(head, sb_at::LOGBLOCKS).is_ok_and(|n| n == 0)
         || be64(head, sb_at::LOGSTART).is_ok_and(|n| n == 0);
     if external {
@@ -118,6 +123,7 @@ pub(crate) fn open(
             JournalState::NotReplayed {
                 reason: "the log is on another device, which is not read".into(),
             },
+            0,
         );
     }
     let geo = match Geo::for_log(head) {
@@ -130,8 +136,8 @@ pub(crate) fn open(
         log = log.closed_only();
     }
     match log.inspect() {
-        Ok(State::Clean) => (source, JournalState::Clean),
-        Ok(State::Dirty(txs)) if txs.is_empty() => (source, JournalState::Clean),
+        Ok(State::Clean) => (source, JournalState::Clean, 0),
+        Ok(State::Dirty(txs)) if txs.is_empty() => (source, JournalState::Clean, 0),
         Ok(State::Dirty(txs)) => {
             let count = u32::try_from(txs.len()).unwrap_or(u32::MAX);
             match replayed_sectors(&*source, txs.into_iter().flatten()) {
@@ -148,18 +154,20 @@ pub(crate) fn open(
                         transactions: count,
                         stopped_early: false,
                     };
-                    overlay(source, sectors, state)
+                    overlay(source, sectors, state, log.last_lsn())
                 }
                 Err(e) => not_replayed(source, &e),
             }
         }
         // Not only this crate's own records: the kernel's log.
         Err(e) if v5 => match recover::replay(&*source, &log, &geo) {
-            Ok(Outcome::Clean) => (source, JournalState::Clean),
+            Ok(Outcome::Clean) => (source, JournalState::Clean, 0),
             Ok(Outcome::Own) => not_replayed(source, &e),
             Ok(Outcome::Replayed {
                 sectors,
                 transactions,
+                stopped_early,
+                last,
                 partial,
             }) => {
                 let state = match partial {
@@ -169,10 +177,10 @@ pub(crate) fn open(
                     },
                     None => JournalState::Replayed {
                         transactions,
-                        stopped_early: false,
+                        stopped_early,
                     },
                 };
-                overlay(source, sectors, state)
+                overlay(source, sectors, state, last)
             }
             Err(k) => not_replayed(source, &k),
         },
@@ -185,7 +193,8 @@ fn overlay(
     source: Arc<dyn BlockSource>,
     sectors: BTreeMap<u64, Vec<u8>>,
     state: JournalState,
-) -> (Arc<dyn BlockSource>, JournalState) {
+    last: u64,
+) -> Opened {
     let unit = u64::from(source.sector_size().max(512));
     (
         Arc::new(Replayed {
@@ -194,5 +203,6 @@ fn overlay(
             sectors,
         }),
         state,
+        last,
     )
 }

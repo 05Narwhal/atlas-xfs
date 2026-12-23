@@ -236,7 +236,7 @@ pub fn mount_with_realtime(
     }
     // The log: an unclosed log is taken in, in memory; one that cannot be is
     // reported, and the volume reads as it is.
-    let (source, journal) = write::replay::open(source, &head, sb.geo.v5);
+    let (source, journal, replayed_to) = write::replay::open(source, &head, sb.geo.v5);
     // The superblock itself may have changed in the log (label, counts).
     let sb = if matches!(
         journal,
@@ -265,7 +265,22 @@ pub fn mount_with_realtime(
         .unwrap_or(sb.label.len());
     let label = String::from_utf8_lossy(sb.label.get(..label_len).unwrap_or(&[])).into_owned();
     let total = sb.geo.data_blocks.saturating_mul(sb.geo.block_size);
-    let free = sb.free_blocks.min(sb.geo.data_blocks);
+    // Linux brings the superblock's free count up to date only when it
+    // unmounts, and sums the group headers after a crash: so does a replay.
+    let replayed = matches!(
+        journal,
+        JournalState::Replayed { .. } | JournalState::Partial { .. }
+    );
+    let summed = if replayed && sb.geo.v5 {
+        free_by_groups(
+            inner.source.as_ref(),
+            &sb.geo,
+            u64::from(bytes::be16(&head, 102)?),
+        )
+    } else {
+        None
+    };
+    let free = summed.unwrap_or(sb.free_blocks).min(sb.geo.data_blocks);
     let mut info = VolumeInfo::new(if label.is_empty() {
         "XFS volume".to_owned()
     } else {
@@ -276,7 +291,9 @@ pub fn mount_with_realtime(
     info.total_bytes = Some(total);
     info.free_bytes = Some(free.saturating_mul(sb.geo.block_size));
     let mut change = [0u8; 16];
-    change[..8].copy_from_slice(&sb.free_blocks.to_be_bytes());
+    // A replay changes the tree without the superblock's counts moving (Linux
+    // puts them right only when it mounts): the last record taken in tells.
+    change[..8].copy_from_slice(&(sb.free_blocks ^ replayed_to.rotate_left(32)).to_be_bytes());
     let used = sb.icount.saturating_sub(sb.ifree);
     // The sequence number moves with changes that move no count, a rename.
     change[8..].copy_from_slice(&(used ^ sb.lsn.rotate_left(24)).to_be_bytes());
@@ -289,6 +306,34 @@ pub fn mount_with_realtime(
         },
         crc_ok: !sb.crc_bad,
     })
+}
+
+/// Allocation group headers summed after a replay at most.
+const MAX_SUMMED_AGS: u64 = 1 << 16;
+
+/// The free blocks the allocation group headers (AGF) hold, or `None` when
+/// there are too many groups or one has no readable header.
+fn free_by_groups(source: &dyn BlockSource, geo: &Geometry, sect_size: u64) -> Option<u64> {
+    if geo.ag_count > MAX_SUMMED_AGS {
+        return None;
+    }
+    let mut free = 0u64;
+    let mut agf = [0u8; 512];
+    for agno in 0..geo.ag_count {
+        let at = agno
+            .checked_mul(geo.ag_blocks)?
+            .checked_mul(geo.block_size)?
+            .checked_add(sect_size)?;
+        source.read_at(at, &mut agf).ok()?;
+        if !agf.starts_with(b"XAGF") {
+            return None;
+        }
+        // The free list, the free extents, the free space trees' own blocks.
+        for field in [48, 52, 60] {
+            free = free.saturating_add(u64::from(bytes::be32(&agf, field).ok()?));
+        }
+    }
+    Some(free)
 }
 
 fn lossy(bytes: &[u8]) -> String {

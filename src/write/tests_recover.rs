@@ -245,6 +245,56 @@ fn an_inode_newer_than_the_log_is_not_overwritten() {
     assert_eq!(batch.iter().count(), 0);
 }
 
+/// Linux puts the superblock's counts right only when it mounts, so two
+/// states of a crashed volume can hold the same ones: the identity, which
+/// says whether a saved search index is still good, tells them apart by what
+/// was replayed.
+#[test]
+fn a_replay_that_ends_elsewhere_is_another_identity() {
+    let base = load_packed(include_bytes!("../fixtures/replay/big-torn.pack.zst"));
+    let mut head = vec![0u8; 4096];
+    base.read_at(0, &mut head).unwrap();
+    let geo = Geo::for_log(&head).unwrap();
+    let whole = mount(base.clone()).unwrap();
+    // The same volume with the last whole record of its log lost as well (the
+    // very last one is half written already).
+    let mut log = vec![0u8; 4 << 20];
+    base.read_at(geo.log_start, &mut log).unwrap();
+    let mut records: Vec<(u64, u64)> = log
+        .chunks(512)
+        .enumerate()
+        .filter(|(i, s)| {
+            s.starts_with(&[0xFE, 0xED, 0xBA, 0xBE]) && s[20..24] == (*i as u32).to_be_bytes()
+        })
+        .map(|(i, s)| (u64::from_be_bytes(s[16..24].try_into().unwrap()), i as u64))
+        .collect();
+    records.sort_unstable();
+    let last = records[records.len() - 2].1;
+    let image = Overlay::new(base.clone());
+    image
+        .write_at(geo.log_start + last * 512, &[0; 512])
+        .unwrap();
+    let shorter = mount(image).unwrap();
+    assert_ne!(
+        whole.identity().unwrap().change,
+        shorter.identity().unwrap().change
+    );
+}
+
+/// The figures are `sb_fdblocks` of the same volumes after Linux recovered
+/// and unmounted them; the crashed superblocks still say otherwise. On `frag`
+/// the kernel also trimmed 2 blocks a file held past its end before it
+/// unmounted, which is not part of recovery.
+#[test]
+fn free_space_after_a_replay_is_the_kernels() {
+    let basic: &[u8] = include_bytes!("../fixtures/replay/basic.pack.zst");
+    let frag: &[u8] = include_bytes!("../fixtures/replay/frag.pack.zst");
+    for (packed, blocks) in [(basic, 114_202u64), (frag, 112_849 - 2)] {
+        let fs = mount(load_packed(packed)).unwrap();
+        assert_eq!(fs.info().free_bytes, Some(blocks * 4096));
+    }
+}
+
 /// Every `<name>.crash.img` of `ATLAS_XFS_LOG_DIR` against `<name>.manifest`
 /// (the harness in `disk-atlas-testing/y5-l/xfs-log`).
 #[test]

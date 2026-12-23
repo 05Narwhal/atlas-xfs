@@ -9,7 +9,8 @@
 //!
 //! The head is found as far as a cut write allows: the kernel keeps several
 //! log buffers in flight, so blocks short of the head can be missing, and the
-//! records at the end can be half written. Records from the tail to the head
+//! records at the end can be half written. Only the last eight records can be
+//! (the kernel gives up on a damaged one further back, and so does this). Records from the tail to the head
 //! give operations, which are put back together into transactions (a region
 //! can be split over records), and committed transactions give items:
 //! changed pieces of metadata buffers, inodes, newly made inode chunks, and
@@ -46,15 +47,18 @@ const EXT_CRC_LEN: usize = 260;
 const HEADER_CYCLE_SIZE: u32 = 32 * 1024;
 /// The largest log buffer (`logbsize`), so the largest record.
 const MAX_ICLOG: u32 = 256 * 1024;
-/// Log buffers the kernel has in flight at most.
+/// Log buffers the kernel has in flight at most: a record that is not whole
+/// is left out, with all after it, only among the last this many (measured:
+/// kernel 7.2 mounts with the 8th record from the head damaged, and fails
+/// with "failed to locate log tail" at the 9th).
 const MAX_ICLOGS: u64 = 8;
 /// Blocks before the head that writes in flight can have left unwritten.
 const WINDOW: u64 = MAX_ICLOGS * (MAX_ICLOG as u64 / BB as u64 + 8);
 /// Bytes of log operations held at most.
 const MAX_HELD: u64 = 512 << 20;
-/// Sectors of the volume the replay can change at most (256 MiB of 512 byte
-/// sectors).
-const MAX_SECTORS: usize = 512 * 1024;
+/// Bytes of the volume the replay can change at most: they are held for as
+/// long as the volume is mounted.
+const MAX_CHANGED: u64 = 256 << 20;
 /// The transaction type of this crate's own transactions.
 const OWN_TYPE: u32 = 0x5841_5833;
 const TRANS_MAGIC: u32 = 0x5452_414E;
@@ -121,6 +125,10 @@ pub(crate) enum Outcome {
     Replayed {
         sectors: BTreeMap<u64, Vec<u8>>,
         transactions: u32,
+        /// Records at the end were not whole and are left out.
+        stopped_early: bool,
+        /// The sequence number of the last record taken in.
+        last: u64,
         partial: Option<&'static str>,
     },
 }
@@ -269,8 +277,39 @@ fn distance(log: &Log, from: u64, to: u64) -> u64 {
     log.wrapped(to.saturating_add(log.bb()).saturating_sub(from))
 }
 
+/// The records headed between block `from` and `head`, the one at `from`
+/// counted even when its header is not there.
+fn records_from(log: &Log, from: u64, head: u64) -> Result<u64> {
+    let span = distance(log, from, head);
+    let mut count = 1u64;
+    let mut done = 1u64;
+    while done < span {
+        let at = log.wrapped(from.saturating_add(done));
+        let n = span
+            .saturating_sub(done)
+            .min(512)
+            .min(log.bb().saturating_sub(at));
+        for (i, b) in log.read(at, n)?.chunks(BB).enumerate() {
+            let here = at.saturating_add(i as u64);
+            if be32(b, 0)? == MAGIC && be64(b, 16)? & u64::from(u32::MAX) == here {
+                count = count.saturating_add(1);
+            }
+        }
+        done = done.saturating_add(n);
+    }
+    Ok(count)
+}
+
+/// What the records from the tail to the head hold.
+struct Recorded {
+    txs: Vec<Trans>,
+    stopped_early: bool,
+    /// The sequence number of the last record.
+    last: u64,
+}
+
 enum Walk {
-    Done(Vec<Trans>),
+    Done(Vec<Trans>, u64),
     /// The record at this block is not whole.
     Cut(u64),
 }
@@ -282,6 +321,7 @@ fn walk(log: &Log, tail: u64, head: u64) -> Result<Walk> {
     let mut done = Vec::new();
     let mut held = 0u64;
     let mut walked = 0u64;
+    let mut last = 0u64;
     let end = log.wrapped(head);
     while block != end {
         let Some(r) = record(log, block)? else {
@@ -290,6 +330,7 @@ fn walk(log: &Log, tail: u64, head: u64) -> Result<Walk> {
         if r.blocks > distance(log, block, head) {
             return Ok(Walk::Cut(block));
         }
+        last = r.lsn;
         walked = walked.saturating_add(r.blocks);
         if walked > log.bb() {
             return Err(damaged());
@@ -345,31 +386,49 @@ fn walk(log: &Log, tail: u64, head: u64) -> Result<Walk> {
         }
         block = log.wrapped(block.saturating_add(r.blocks));
     }
-    Ok(Walk::Done(done))
+    Ok(Walk::Done(done, last))
 }
 
 /// The committed transactions of the log, oldest first; `None` when it is
 /// closed.
-fn transactions(log: &Log) -> Result<Option<Vec<Trans>>> {
-    let mut head = find_head(log)?;
+fn transactions(log: &Log) -> Result<Option<Recorded>> {
+    let end = find_head(log)?;
+    let mut head = end;
+    let mut stopped_early = false;
     for _ in 0..=MAX_ICLOGS {
         let last = log.last_header(head)?;
         let first = log.read(last, 2)?;
         if Log::is_unmount(&first)? && record(log, last)?.is_some() {
-            return Ok(None);
+            // Records after an unmount record were not whole: nothing is
+            // left to say the volume is as it was closed.
+            return if stopped_early {
+                Err(damaged())
+            } else {
+                Ok(None)
+            };
         }
         let tail = be64(&first, 24)? & u64::from(u32::MAX);
         if tail >= log.bb() {
             return Err(invalid("log tail", tail));
         }
         match walk(log, tail, head)? {
-            Walk::Done(t) => return Ok(Some(t)),
+            Walk::Done(txs, _) if stopped_early && txs.is_empty() => return Err(damaged()),
+            Walk::Done(txs, last) => {
+                return Ok(Some(Recorded {
+                    txs,
+                    stopped_early,
+                    last,
+                }));
+            }
             // Only the writes in flight when it stopped can be half done.
-            // A head at block 0 is the end of the log.
-            Walk::Cut(at) if distance(log, at, head) <= WINDOW => {
+            Walk::Cut(at) => {
+                if distance(log, at, end) > WINDOW || records_from(log, at, end)? > MAX_ICLOGS {
+                    return Err(damaged());
+                }
+                stopped_early = true;
+                // A head at block 0 is the end of the log.
                 head = if at == 0 { log.bb() } else { at };
             }
-            Walk::Cut(_) => return Err(damaged()),
         }
     }
     Err(damaged())
@@ -429,7 +488,8 @@ impl Overlay<'_> {
             let take = size
                 .saturating_sub(into)
                 .min(data.len().saturating_sub(done));
-            if self.sectors.len() >= MAX_SECTORS && !self.sectors.contains_key(&base) {
+            let held = (self.sectors.len() as u64).saturating_mul(self.unit);
+            if held >= MAX_CHANGED && !self.sectors.contains_key(&base) {
                 return Err(too_large());
             }
             let sector = match self.sectors.entry(base) {
@@ -488,9 +548,16 @@ fn block_lsn(block: &[u8]) -> Option<(usize, Option<usize>)> {
     }
 }
 
-/// Whether the object holds a change at `lsn` or a later one already.
+/// Whether a buffer holds a change at `lsn` or a later one already.
 fn newer(held: u64, lsn: u64) -> bool {
     held != 0 && held != u64::MAX && held >= lsn
+}
+
+/// Whether an inode holds a change later than `lsn`. An equal one is taken in
+/// again: two transactions can start in one record, and the replay itself
+/// stamps the inode with the first's number.
+fn newer_inode(held: u64, lsn: u64) -> bool {
+    newer(held, lsn) && held != lsn
 }
 
 /// The format region of a buffer item.
@@ -665,7 +732,7 @@ impl Replay<'_> {
         if be16(&disk, 0)? != INODE_MAGIC {
             return Err(invalid("di_magic", ino));
         }
-        if u8_at(&disk, 4)? >= 3 && newer(be64(&disk, 112)?, lsn) {
+        if u8_at(&disk, 4)? >= 3 && newer_inode(be64(&disk, 112)?, lsn) {
             return Ok(());
         }
         let core = item.get(1).ok_or_else(damaged)?;
@@ -897,7 +964,12 @@ fn items(t: &Trans) -> Result<Vec<Item<'_>>> {
 
 /// Takes in the log: the changed sectors of the volume `source` holds.
 pub(crate) fn replay(source: &dyn BlockSource, log: &Log, geo: &Geo) -> Result<Outcome> {
-    let Some(txs) = transactions(log)? else {
+    let Some(Recorded {
+        txs,
+        stopped_early,
+        last,
+    }) = transactions(log)?
+    else {
         return Ok(Outcome::Clean);
     };
     let mut parsed = Vec::with_capacity(txs.len());
@@ -978,6 +1050,105 @@ pub(crate) fn replay(source: &dyn BlockSource, log: &Log, geo: &Geo) -> Result<O
     Ok(Outcome::Replayed {
         sectors: r.vol.sectors,
         transactions: u32::try_from(parsed.len()).unwrap_or(u32::MAX),
+        stopped_early,
+        last,
         partial: r.partial,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_image::{Sparse, load_packed};
+
+    fn volume() -> (Geo, std::sync::Arc<Sparse>) {
+        let image = load_packed(include_bytes!("../fixtures/l_dirty.pack.zst"));
+        let mut head = vec![0u8; 4096];
+        image.read_at(0, &mut head).unwrap();
+        (Geo::for_log(&head).unwrap(), image)
+    }
+
+    fn replay_over<'a>(geo: &'a Geo, base: &'a Sparse) -> Replay<'a> {
+        Replay {
+            geo,
+            vol: Overlay {
+                base,
+                unit: 512,
+                end: base.len(),
+                sectors: BTreeMap::new(),
+            },
+            cancelled: BTreeMap::new(),
+            changed: BTreeMap::new(),
+            open: HashSet::new(),
+            partial: None,
+        }
+    }
+
+    /// Two transactions can start in one record, so carry one sequence
+    /// number: the second change to an inode is taken in too, though the
+    /// first one's replay stamped the inode with that number. An inode that
+    /// holds a later number is left as it is.
+    #[test]
+    fn an_inode_logged_twice_from_one_record_takes_both_changes() {
+        let (geo, image) = volume();
+        let mut r = replay_over(&geo, &image);
+        let ino = geo.root_ino;
+        let (agno, agino) = geo.split_ino(ino).unwrap();
+        let per_block = 1u32 << geo.inop_log;
+        let block = geo.offset(agno, agino / per_block).unwrap();
+        let within = (agino % per_block) * geo.inode_size;
+        let logged = |mode: u16| {
+            let mut fmt = vec![0u8; 56];
+            fmt[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
+            fmt[16..24].copy_from_slice(&ino.to_le_bytes());
+            fmt[40..48].copy_from_slice(&(block / 512).to_le_bytes());
+            fmt[48..52].copy_from_slice(&(geo.block_size / 512).to_le_bytes());
+            fmt[52..56].copy_from_slice(&within.to_le_bytes());
+            let mut core = vec![0u8; CORE];
+            core[0..2].copy_from_slice(&INODE_MAGIC.to_le_bytes());
+            core[2..4].copy_from_slice(&mode.to_le_bytes());
+            core[4] = 3;
+            core[152..160].copy_from_slice(&ino.to_le_bytes());
+            vec![fmt, core]
+        };
+        let mode =
+            |r: &Replay<'_>| be16(&r.vol.read(block + u64::from(within), 512).unwrap(), 2).unwrap();
+        let lsn = 5 << 32;
+        r.inode(lsn, &logged(0o40700)).unwrap();
+        r.inode(lsn, &logged(0o40711)).unwrap();
+        assert_eq!(mode(&r), 0o40711);
+        // An older transaction after that does not.
+        r.inode(lsn - 1, &logged(0o40777)).unwrap();
+        assert_eq!(mode(&r), 0o40711);
+    }
+
+    /// A folder block that holds a change as new as the logged one, or newer,
+    /// is left as it is; an older one takes the pieces in.
+    #[test]
+    fn a_block_newer_than_the_log_is_not_overwritten() {
+        let (geo, image) = volume();
+        let mut r = replay_over(&geo, &image);
+        // A block in the middle of the first allocation group.
+        let at = geo.offset(0, geo.ag_blocks / 2).unwrap();
+        let mut block = vec![0u8; 4096];
+        block[0..4].copy_from_slice(b"XDB3");
+        block[16..24].copy_from_slice(&100u64.to_be_bytes());
+        block[24..40].copy_from_slice(&geo.uuid);
+        r.vol.write(at, &block).unwrap();
+        // One piece of 128 bytes, the second of the block.
+        let mut fmt = vec![0u8; 24];
+        fmt[0..2].copy_from_slice(&LI_BUF.to_le_bytes());
+        fmt[6..8].copy_from_slice(&8u16.to_le_bytes());
+        fmt[8..16].copy_from_slice(&(at / 512).to_le_bytes());
+        fmt[16..20].copy_from_slice(&1u32.to_le_bytes());
+        fmt[20] = 0b10;
+        let item = vec![fmt, vec![0xAB; 128]];
+        let piece = |r: &Replay<'_>| r.vol.read(at + 128, 1).unwrap()[0];
+        for lsn in [99, 100] {
+            r.buffer(lsn, &item).unwrap();
+            assert_eq!(piece(&r), 0, "a change at {lsn}");
+        }
+        r.buffer(101, &item).unwrap();
+        assert_eq!(piece(&r), 0xAB);
+    }
 }
