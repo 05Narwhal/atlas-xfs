@@ -322,7 +322,33 @@ fn make(
         item.mtime = time_of(t);
         item.atime = time_of(t);
     }
+    if kind != S_IFLNK {
+        inherit_acl(space, &dir, &mut item)?;
+    }
     Ok(item)
+}
+
+/// Gives the new `item` what its folder `dir` passes on through its default
+/// ACL: the access list cut to the mode asked for, and to a folder the default
+/// list itself. A symbolic link gets neither.
+fn inherit_acl(space: &mut Space, dir: &Inode, item: &mut Inode) -> Result<()> {
+    let Some(found) = space
+        .attr_list(dir)?
+        .into_iter()
+        .find(|a| a.flags == ROOT && a.name == acl::DEFAULT)
+    else {
+        return Ok(());
+    };
+    let default = space.attr_value(dir, &found)?;
+    let access = acl::inherit(&default, item.mode & 0o777)?;
+    item.mode = (item.mode & !0o777) | access.bits;
+    if !access.minimal {
+        space.attr_set(item, ROOT, acl::ACCESS, &access.value)?;
+    }
+    if item.is_dir() {
+        space.attr_set(item, ROOT, acl::DEFAULT, &default)?;
+    }
+    Ok(())
 }
 
 fn stopped() -> Error {

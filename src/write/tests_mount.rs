@@ -1026,6 +1026,115 @@ fn cuts_leave_the_access_list_and_the_mode_together() {
     });
 }
 
+/// A new file and folder take their folder's default list, cut to the mode
+/// they are made with; a symbolic link takes nothing.
+#[test]
+fn new_items_inherit_the_default_list() {
+    let fs = open(Overlay::new(fixture("w_default")));
+    let times = NewTimes::default();
+    let dir = fs.create_dir(fs.root(), "d", &times).unwrap();
+    put(&fs, dir, DEFAULT, &named_acl()).unwrap();
+    let empty = |parent, name: &str| {
+        fs.create_file(parent, name, &mut std::io::empty(), 0, &times, &mut go)
+            .unwrap()
+    };
+    // Made with 0644: the mask and others lose what the mode does not ask.
+    let file = empty(dir, "f");
+    assert_eq!(mode_of(&fs, file), 0o640);
+    let taken = |mask: u16| {
+        posix_acl(&[
+            (0x01, 6, NONE),
+            (0x02, 7, 1000),
+            (0x04, 4, NONE),
+            (0x10, mask, NONE),
+            (0x20, 0, NONE),
+        ])
+    };
+    let read = |node, name| fs.read_xattr(node, name, 1 << 16).unwrap();
+    assert_eq!(read(file, ACCESS), Some(taken(4)));
+    assert_eq!(read(file, DEFAULT), None);
+    // A folder also passes the list on, as it is.
+    let sub = fs.create_dir(dir, "sub", &times).unwrap();
+    assert_eq!(mode_of(&fs, sub), 0o650);
+    assert_eq!(read(sub, ACCESS), Some(taken(5)));
+    assert_eq!(read(sub, DEFAULT), Some(named_acl()));
+    assert_eq!(read(empty(sub, "deep"), ACCESS), Some(taken(4)));
+    let link = fs
+        .create_link(
+            dir,
+            "l",
+            "f",
+            LinkKind::Symlink { directory: false },
+            &times,
+        )
+        .unwrap();
+    assert_eq!(mode_of(&fs, link), 0o777);
+    assert_eq!(read(link, ACCESS), None);
+    // A list that says no more than a mode leaves no list behind.
+    let minimal = posix_acl(&[(0x01, 7, NONE), (0x04, 0, NONE), (0x20, 5, NONE)]);
+    put(&fs, dir, DEFAULT, &minimal).unwrap();
+    let plain = empty(dir, "g");
+    assert_eq!(mode_of(&fs, plain), 0o604);
+    assert_eq!(read(plain, ACCESS), None);
+    assert_clean(&fs, "inherited lists");
+}
+
+/// A cut at every write of making a folder under a default list leaves no
+/// folder, or one with its lists and mode.
+#[test]
+fn cuts_leave_a_new_item_with_its_lists_or_not_at_all() {
+    let base = Overlay::new(fixture("w_default"));
+    {
+        let fs = open(base.clone());
+        let dir = fs.create_dir(fs.root(), "d", &NewTimes::default()).unwrap();
+        put(&fs, dir, DEFAULT, &named_acl()).unwrap();
+        fs.close().unwrap();
+    }
+    prove("make a folder under a default list", &base, &|fs| {
+        fs.create_dir(child(fs, "d"), "new", &NewTimes::default())
+            .map(drop)
+    });
+}
+
+/// Under two folders with default lists on the image named by
+/// `XFS_DEFAULT_ACL_IMAGE`, makes `ours` with the modes `touch` and `mkdir`
+/// ask for, for the kernel to make `theirs` beside them.
+#[test]
+#[ignore = "writes the image named by XFS_DEFAULT_ACL_IMAGE"]
+fn inherited_lists_on_an_image() {
+    let path = std::env::var("XFS_DEFAULT_ACL_IMAGE").expect("XFS_DEFAULT_ACL_IMAGE");
+    let target: Arc<dyn BlockTarget> = Arc::new(
+        atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).expect("the image"),
+    );
+    let fs = open(target);
+    let minimal = posix_acl(&[(0x01, 7, NONE), (0x04, 0, NONE), (0x20, 5, NONE)]);
+    for (folder, list) in [("d", named_acl()), ("m", minimal)] {
+        let dir = fs
+            .create_dir(fs.root(), folder, &NewTimes::default())
+            .unwrap();
+        put(&fs, dir, DEFAULT, &list).unwrap();
+        let spec = atlas_fs_core::fs::NewFile {
+            unix: Some(atlas_fs_core::fs::UnixMeta {
+                mode: 0o666,
+                uid: 0,
+                gid: 0,
+            }),
+            ..Default::default()
+        };
+        fs.create_file_with(dir, "ours", &mut std::io::empty(), &spec, &mut go)
+            .unwrap();
+        let owner = atlas_fs_core::fs::Owner {
+            user: 0,
+            group: 0,
+            mode: 0o777,
+        };
+        fs.create_dir_as(dir, "ours.d", &NewTimes::default(), owner)
+            .unwrap();
+    }
+    assert_clean(&fs, "inherited lists on an image");
+    fs.close().unwrap();
+}
+
 /// Writes ACLs into the image named by `XFS_ACL_IMAGE` (a copy of `x_attr5`),
 /// for `getfacl`, the kernel and `xfs_repair -n` to judge.
 #[test]

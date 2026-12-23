@@ -15,7 +15,7 @@
 
 Writing (version 5):
 
-- Files and folders: create, overwrite, rename, move, remove; hard links, symbolic links, extended attributes, POSIX ACLs (`system.posix_acl_access` and `_default`, with the mode kept in step; a new file does not inherit its folder's default list), mode, owner and times.
+- Files and folders: create, overwrite, rename, move, remove; hard links, symbolic links, extended attributes, POSIX ACLs (`system.posix_acl_access` and `_default`, with the mode kept in step; a new file or folder inherits its folder's default list, as measured against Linux 7.2.15), mode, owner and times.
 - **Every operation is one logged transaction** in the volume's own log, which Linux replays after a cut; the writer replays what it logged itself.
 - Reference-counted (reflink) and reverse-mapped volumes, free inode trees, sparse inode chunks, big timestamps, large extent counts and parent pointers are kept right.
 
@@ -150,7 +150,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Read data | generated images (`release:XFS`) | - |
 | Journal | generated images (`test:a_linux_log_reads_as_the_kernel_recovers_it`): an unclosed log is taken in on every mount, in memory: this crate's own and one Linux wrote on a version 5 volume; an unfinished block mapping, attribute or exchange intent makes the state partial; version 4 and external logs are reported, not replayed | generated images (`release:XFS`): every operation is one logged transaction; the writer replays what it logged itself |
 | Extended attributes | generated images (`test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them`) | generated images (`release:XFS`): a list that does not fit one leaf block (hundreds of attributes, or about 140 hard links on a volume with parent pointers) needs the node form, which is not written: adding to it is refused |
-| ACLs | generated images (`test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them`) | generated images (`test:an_access_list_and_the_mode_stay_in_step`): set, removed and followed by chmod; a new file does not inherit its folder's default list |
+| ACLs | generated images (`test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them`) | generated images (`test:an_access_list_and_the_mode_stay_in_step`): set, removed and followed by chmod; a new file or folder inherits its folder's default list, as measured against Linux 7.2.15 |
 | Multi-device | generated images (`test:realtime_files_read_through_the_realtime_device`): a volume with a realtime section keeps its realtime files on a second device: mount_with_realtime reads them (holes and unwritten extents too); without it the volume mounts and those files are refused by name. Disk Atlas asks for that device in the volume menu | not supported (`test:a_volume_with_a_realtime_section_is_refused_for_writing_and_left_untouched`): a volume with a realtime section is never written |
 | Compression | n/a | n/a |
 | Encryption | n/a: XFS has no encryption feature; an encrypted volume is a layer below it (LUKS) | n/a |

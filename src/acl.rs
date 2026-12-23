@@ -146,6 +146,35 @@ pub(crate) fn chmod(value: &mut [u8], bits: u16) -> Result<()> {
     Ok(())
 }
 
+/// What a new item gets from its folder's default list `default` (in the
+/// stored form), when the program creating it asks for the permission bits
+/// `asked` (the umask does not apply): the list cut down to those bits, as
+/// Linux does.
+pub(crate) fn inherit(default: &[u8], asked: u16) -> Result<Stored> {
+    let mut value = to_posix(default)?;
+    let count = value.len().saturating_sub(4) / 8;
+    let at = |i: usize| 4usize.saturating_add(i.saturating_mul(8));
+    let mut masked = false;
+    for i in 0..count {
+        masked |= le16(&value, at(i))? == MASK;
+    }
+    for i in 0..count {
+        let keep = match le16(&value, at(i))? {
+            USER_OBJ => asked >> 6,
+            GROUP_OBJ if !masked => asked >> 3,
+            MASK => asked >> 3,
+            OTHER => asked,
+            _ => continue,
+        } & 7;
+        let perm = le16(&value, at(i).saturating_add(2))? & keep;
+        value
+            .get_mut(at(i).saturating_add(2)..at(i).saturating_add(4))
+            .ok_or_else(refused)?
+            .copy_from_slice(&perm.to_le_bytes());
+    }
+    from_posix(&value)
+}
+
 /// The stored ACL `value` in the form programs see.
 pub(crate) fn to_posix(value: &[u8]) -> Result<Vec<u8>> {
     let count = be32(value, 0)? as usize;
