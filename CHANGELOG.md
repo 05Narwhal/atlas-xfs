@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Repair inside a write: with a `RepairJournal` (`WriteOptions::with_repair`), the first change of a volume whose superblock counts are stale keeps the old superblock sector first and notes it; changes write the right counts, as they always have, also when the journal could not keep the old sector. `WriteOptions` is no longer `Copy`.
 - Reading: `mount_with_realtime(data, rt)` opens a volume with a realtime section together with its realtime device; realtime files read through it (made by the kernel with `mkfs.xfs -r rtdev=` and `chattr +r`; `xfs_repair -n` clean). `mount` alone still opens such a volume and refuses a realtime file by name (before, every realtime file was refused). `Xfs::realtime_bytes` and `realtime_attached` say what a volume needs. A realtime file has no `extents` (they are not places on the data device). The superblock's realtime extent count must be `rblocks / rextsize` (a last partial extent is allowed, as mkfs leaves it), a realtime flag on a volume without a realtime section or on anything but a regular file is refused, and an extent past the end of the realtime section is refused.
 
 - Reading: version 5 blocks are checked against where they are and which volume they belong to, not only by checksum: inodes, extent B-tree blocks, remote symbolic link blocks, folder data blocks, attribute blocks and remote attribute value blocks must carry the volume's UUID (its `meta_uuid` after a UUID change), and every block but the inode its own disk address.

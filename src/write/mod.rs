@@ -32,6 +32,7 @@ pub(crate) mod mount;
 pub(crate) mod names;
 pub(crate) mod recover;
 pub(crate) mod refcount;
+mod repair;
 pub(crate) mod replay;
 pub(crate) mod rmap;
 pub(crate) mod shapes;

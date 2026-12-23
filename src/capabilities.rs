@@ -45,7 +45,7 @@ const XFS_WRITE: &[Cell] = &[
         .note("144 kernel-replayed cut images"),
     Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::MultiDevice, L::NotSupported).proof("test:a_volume_with_a_realtime_section_is_refused_for_writing_and_left_untouched").note("a volume with a realtime section is never written"),
-    Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
+    Cell::new(F::RepairInWrite, L::GeneratedImages).proof("test:stale_counts_are_saved_and_put_right_at_the_first_change").note("stale free block and inode counts in the superblock, with a repair journal that keeps the old sector first; xfs_repair judged"),
 ];
 
 /// What this crate reads and writes, per feature, and how each is known.

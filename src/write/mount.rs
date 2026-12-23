@@ -31,6 +31,7 @@ use atlas_fs_core::fs::{
     Timestamp, UnixMeta, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+use atlas_fs_core::repair::RepairJournal;
 
 use super::attr::{LOCAL, PARENT, ROOT, SECURE};
 use super::bmap::{Ext, MAX_LEN, Mapping, Which};
@@ -51,9 +52,23 @@ const S_ISUID: u16 = 0o4000;
 const S_ISGID: u16 = 0o2000;
 
 /// How the volume is mounted for writing. Nothing to choose yet.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
-pub struct WriteOptions {}
+pub struct WriteOptions {
+    /// Where the old bytes of a repair are kept. `None` (the default): nothing
+    /// is saved or noted. With one, the first change of a volume whose
+    /// superblock counts are stale keeps the superblock first.
+    pub repair: Option<Arc<dyn RepairJournal>>,
+}
+
+impl WriteOptions {
+    /// The same options with a journal for repairs, which allows them.
+    #[must_use]
+    pub fn with_repair(mut self, journal: Arc<dyn RepairJournal>) -> Self {
+        self.repair = Some(journal);
+        self
+    }
+}
 
 struct State {
     space: Space,
@@ -61,6 +76,8 @@ struct State {
     /// nothing more is written until it is mounted again.
     poisoned: bool,
     closed: bool,
+    /// The journal for repairs, until the first change has looked.
+    repair: Option<Arc<dyn RepairJournal>>,
 }
 
 impl State {
@@ -112,7 +129,7 @@ fn note(names: &Mutex<Names>, node: u64, dir: u64, name: &str) {
 /// a realtime section, an external log, and a log that holds changes only
 /// Linux can replay. A log this writer left behind after a cut is replayed
 /// here, which is the one thing a mount writes.
-pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> Result<XfsWrite> {
+pub fn mount_writable(target: Arc<dyn BlockTarget>, options: WriteOptions) -> Result<XfsWrite> {
     let mut space = Space::open(Arc::clone(&target))?;
     space.recover()?;
     let source: Arc<dyn BlockSource> = target;
@@ -123,6 +140,7 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
             space,
             poisoned: false,
             closed: false,
+            repair: options.repair,
         })),
         names: Arc::new(Mutex::new(HashMap::new())),
     })
@@ -452,6 +470,10 @@ impl XfsWrite {
     fn change<T>(&self, op: impl FnOnce(&mut Space) -> Result<T>) -> Result<T> {
         let mut st = held(&self.state);
         st.usable()?;
+        // Only inside a write: the first one the caller asks for.
+        if let Some(journal) = st.repair.take() {
+            st.space.keep_stale_counts(&*journal)?;
+        }
         let done = op(&mut st.space).and_then(|v| {
             st.space.sync_super()?;
             Ok(v)

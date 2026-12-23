@@ -65,6 +65,8 @@ writer.create_file(
 writer.close()?;
 ```
 
+Repair inside a write: one fault only, stale free block and inode counts in the superblock (XFS keeps them lazily, so an unclean stop leaves them behind the allocation group headers; `xfs_repair` counts them again). Every change writes the right counts; with `WriteOptions::with_repair`, the first change of such a volume also gives the `RepairJournal` the old superblock sector first and notes one line. When the journal cannot keep the sector, a line says so; the change writes the counts all the same. Nothing else is repaired: the writer refuses what it cannot trust.
+
 ## How it works
 
 A node id is the inode number. Metadata read from the disk is checked before use: every length, offset and count, the checksum of version 5 blocks and inodes, and the owner and number each one records.
@@ -162,7 +164,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Check | - | generated images (`release:XFS`) |
 | Crash safety | - | generated images (`release:XFS`): 144 kernel-replayed cut images |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
-| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+| Repair inside a write | - | generated images (`test:stale_counts_are_saved_and_put_right_at_the_first_change`): stale free block and inode counts in the superblock, with a repair journal that keeps the old sector first; xfs_repair judged |
 
 Limits and unsupported features:
 

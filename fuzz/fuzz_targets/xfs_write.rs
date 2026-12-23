@@ -24,6 +24,7 @@ use atlas_fs_core::fs::{
     SetTimes, Stream, Timestamp,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
+use atlas_fs_core::repair::{RepairJournal, Saved};
 use atlas_fs_core::testkit::{CutDevice, CutMode};
 use atlas_xfs::fuzz_seeds::{log_range, reseal, reseal_record, writable_volumes};
 use atlas_xfs::test_image::Sparse;
@@ -137,9 +138,23 @@ fn populate(target: Arc<dyn BlockTarget>) -> Result<()> {
     let root = fs.root();
     let dir = fs.create_dir(root, "dir", &times)?;
     for i in 0..70u32 {
-        fs.create_file(dir, &format!("file number {i:04}"), &mut std::io::empty(), 0, &times, &mut go)?;
+        fs.create_file(
+            dir,
+            &format!("file number {i:04}"),
+            &mut std::io::empty(),
+            0,
+            &times,
+            &mut go,
+        )?;
     }
-    let f = fs.create_file(dir, "data", &mut std::io::repeat(7), 20_000, &times, &mut go)?;
+    let f = fs.create_file(
+        dir,
+        "data",
+        &mut std::io::repeat(7),
+        20_000,
+        &times,
+        &mut go,
+    )?;
     let value = [9u8; 6000];
     fs.write_xattr(f, "user.big", &mut &value[..], 6000, &mut go)?;
     fs.write_xattr(f, "user.small", &mut &value[..10], 10, &mut go)?;
@@ -169,10 +184,17 @@ fn starts() -> &'static [Start] {
                 r
             };
             let pieces = clean.pieces.lock().unwrap().clone();
-            let counting = Arc::new(CutDevice::counting(Overlay::new(base.clone(), pieces.clone())));
+            let counting = Arc::new(CutDevice::counting(Overlay::new(
+                base.clone(),
+                pieces.clone(),
+            )));
             remove(counting.clone()).expect("remove");
             let dirty = Overlay::new(base.clone(), pieces.clone());
-            let cut = Arc::new(CutDevice::new(dirty.clone(), counting.writes() - 1, CutMode::Fail));
+            let cut = Arc::new(CutDevice::new(
+                dirty.clone(),
+                counting.writes() - 1,
+                CutMode::Fail,
+            ));
             let _ = remove(cut);
             let dirty = dirty.pieces.lock().unwrap().clone();
             for pieces in [pieces.clone(), dirty] {
@@ -341,7 +363,12 @@ fn operate(fs: &dyn FileSystem, writer: &dyn FileSystemWrite, input: &mut Input<
         let pick = |n: u8| items.get(usize::from(n) % items.len().max(1)).cloned();
         let folder = |n: u8| {
             let folders: Vec<NodeId> = std::iter::once(fs.root())
-                .chain(items.iter().filter(|i| i.3 == NodeKind::Directory).map(|i| i.0))
+                .chain(
+                    items
+                        .iter()
+                        .filter(|i| i.3 == NodeKind::Directory)
+                        .map(|i| i.0),
+                )
                 .collect();
             folders[usize::from(n) % folders.len()]
         };
@@ -349,12 +376,26 @@ fn operate(fs: &dyn FileSystem, writer: &dyn FileSystemWrite, input: &mut Input<
         let name = name_of(c);
         let len = u64::from(input.word()) * u64::from(a % 5);
         let Some((node, parent, shown, _)) = pick(a) else {
-            let _ = writer.create_file(fs.root(), &name, &mut std::io::repeat(b), len, &times, &mut go);
+            let _ = writer.create_file(
+                fs.root(),
+                &name,
+                &mut std::io::repeat(b),
+                len,
+                &times,
+                &mut go,
+            );
             continue;
         };
         let _ = match op {
             0 => writer
-                .create_file(folder(b), &name, &mut std::io::repeat(c), len, &times, &mut go)
+                .create_file(
+                    folder(b),
+                    &name,
+                    &mut std::io::repeat(c),
+                    len,
+                    &times,
+                    &mut go,
+                )
                 .map(drop),
             1 => writer.create_dir(folder(b), &name, &times).map(drop),
             2 => writer.overwrite(node, &mut std::io::repeat(c), len, &times, &mut go),
@@ -366,17 +407,27 @@ fn operate(fs: &dyn FileSystem, writer: &dyn FileSystemWrite, input: &mut Input<
             7 => {
                 let target = "z".repeat(usize::from(b) * 4 + 1);
                 let kind = LinkKind::Symlink { directory: false };
-                writer.create_link(folder(c), &name, &target, kind, &times).map(drop)
+                writer
+                    .create_link(folder(c), &name, &target, kind, &times)
+                    .map(drop)
             }
             8 if b % 5 == 0 => {
                 // A list from the input, sometimes one Linux would refuse.
                 let value = acl(c % 9);
-                let attr = if c % 2 == 0 { ACL } else { "system.posix_acl_default" };
+                let attr = if c % 2 == 0 {
+                    ACL
+                } else {
+                    "system.posix_acl_default"
+                };
                 writer.write_xattr(node, attr, &mut &value[..], value.len() as u64, &mut go)
             }
             8 => {
                 let value = vec![c; usize::try_from(len % 70_000).unwrap_or(0)];
-                let attr = if b % 2 == 0 { "user.small".to_owned() } else { format!("user.x{b}") };
+                let attr = if b % 2 == 0 {
+                    "user.small".to_owned()
+                } else {
+                    format!("user.x{b}")
+                };
                 writer.write_xattr(node, &attr, &mut &value[..], value.len() as u64, &mut go)
             }
             9 => writer.remove_xattr(node, ["user.small", "user.big", ACL][usize::from(b) % 3]),
@@ -386,7 +437,9 @@ fn operate(fs: &dyn FileSystem, writer: &dyn FileSystemWrite, input: &mut Input<
             11 => writer.set_times(
                 node,
                 &SetTimes {
-                    modified: Some(Timestamp::from_unix_nanos(i64::from(len as u32) * 1_000_000_007)),
+                    modified: Some(Timestamp::from_unix_nanos(
+                        i64::from(len as u32) * 1_000_000_007,
+                    )),
                     ..SetTimes::default()
                 },
             ),
@@ -402,6 +455,18 @@ fn operate(fs: &dyn FileSystem, writer: &dyn FileSystemWrite, input: &mut Input<
             _ => writer.check().map(drop),
         };
     }
+}
+
+/// A repair journal that keeps nothing.
+#[derive(Debug)]
+struct Forget;
+
+impl RepairJournal for Forget {
+    fn save(&self, _: &str, _: &[Saved]) -> atlas_fs_core::error::Result<()> {
+        Ok(())
+    }
+
+    fn note(&self, _: &str, _: &str) {}
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -420,7 +485,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = read.info();
         let _ = read.read_dir(read.root());
     }
-    let Ok(fs) = mount_writable(volume, WriteOptions::default()) else {
+    let options = WriteOptions::default().with_repair(Arc::new(Forget));
+    let Ok(fs) = mount_writable(volume, options) else {
         return;
     };
     if flags & 0x40 != 0 {

@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
@@ -17,6 +17,7 @@ use atlas_fs_core::fs::{
     NodeKind, SetTimes, Stream, Timestamp, UnixMeta,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+use atlas_fs_core::repair::{RepairJournal, Saved};
 use atlas_fs_core::testkit::ops::{self, Data, Op};
 use atlas_fs_core::testkit::{CutDevice, CutMode, cut_points};
 
@@ -1130,4 +1131,144 @@ fn an_attribute_list_too_large_for_a_leaf_is_refused_and_nothing_changes() {
     assert_clean(&fs, "after the refusals");
     fs.remove(file).unwrap();
     assert_clean(&fs, "after removing the file");
+}
+
+// ---- repair inside a write ----
+
+/// A repair journal that keeps everything in memory, or refuses to.
+#[derive(Debug, Default)]
+struct Kept {
+    refuse: bool,
+    saved: Mutex<Vec<(u64, Vec<u8>)>>,
+    lines: Mutex<Vec<String>>,
+}
+
+impl RepairJournal for Kept {
+    fn save(&self, _volume: &str, saved: &[Saved]) -> Result<()> {
+        if self.refuse {
+            return Err(Error::unsupported("no room"));
+        }
+        let mut held = self.saved.lock().unwrap();
+        held.extend(saved.iter().map(|s| (s.offset, s.bytes.clone())));
+        Ok(())
+    }
+
+    fn note(&self, _volume: &str, line: &str) {
+        self.lines.lock().unwrap().push(line.to_owned());
+    }
+}
+
+/// The first `len` bytes: the primary superblock's sector.
+fn super_sector(medium: &Overlay) -> Vec<u8> {
+    let mut head = [0u8; 512];
+    medium.read_at(0, &mut head).unwrap();
+    let mut sector = vec![0u8; usize::from(u16::from_be_bytes([head[102], head[103]]))];
+    medium.read_at(0, &mut sector).unwrap();
+    sector
+}
+
+/// A fixture whose superblock counts 100 free blocks too few, 64 inodes too
+/// many and 3 free inodes too many, checksum and all.
+fn stale(which: &str) -> Arc<Overlay> {
+    let medium = volume(which);
+    let mut sector = super_sector(&medium);
+    for (at, by) in [(144, -100i64), (128, 64), (136, 3)] {
+        let was = u64::from_be_bytes(sector[at..at + 8].try_into().unwrap());
+        let now = was.checked_add_signed(by).unwrap();
+        sector[at..at + 8].copy_from_slice(&now.to_be_bytes());
+    }
+    let sum = crate::crc::crc32c_zeroed(&sector, 224).unwrap();
+    sector[224..228].copy_from_slice(&sum.to_le_bytes());
+    medium.write_at(0, &sector).unwrap();
+    medium
+}
+
+fn make_folder(device: Arc<dyn BlockTarget>, kept: Arc<Kept>) -> Result<()> {
+    let fs = mount_writable(device, WriteOptions::default().with_repair(kept))?;
+    fs.create_dir(fs.root(), "made", &NewTimes::default())?;
+    fs.close()
+}
+
+/// With `ATLAS_XFS_REPAIR_DIR` set, keeps the images for `xfs_repair -n`.
+fn keep_repair(name: &str, medium: &Overlay) {
+    if let Ok(dir) = std::env::var("ATLAS_XFS_REPAIR_DIR") {
+        let mut image = vec![0u8; usize::try_from(medium.len()).unwrap()];
+        medium.read_at(0, &mut image).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join(name), image).unwrap();
+    }
+}
+
+#[test]
+fn stale_counts_are_saved_and_put_right_at_the_first_change() {
+    for which in FIXTURES {
+        let medium = stale(which);
+        let old = super_sector(&medium);
+        keep_repair(&format!("{which}-stale.img"), &medium);
+        let kept = Arc::new(Kept::default());
+        let options = WriteOptions::default().with_repair(kept.clone());
+        let fs = mount_writable(medium.clone(), options).expect(which);
+        // Mounting and checking repair nothing.
+        assert!(!fs.check().unwrap().is_clean(), "{which}");
+        assert_eq!(super_sector(&medium), old, "{which}: before a change");
+        assert!(kept.saved.lock().unwrap().is_empty(), "{which}");
+        for name in ["made", "another"] {
+            fs.create_dir(fs.root(), name, &NewTimes::default())
+                .expect(which);
+        }
+        assert_clean(&fs, which);
+        fs.close().expect(which);
+        assert_eq!(*kept.saved.lock().unwrap(), [(0, old)], "{which}");
+        let lines = kept.lines.lock().unwrap();
+        assert!(
+            lines.len() == 1 && lines[0].ends_with("the next change written corrects them"),
+            "{which}: {lines:?}"
+        );
+        keep_repair(&format!("{which}-repaired.img"), &medium);
+    }
+}
+
+/// Right counts are not noted; a journal that cannot keep the old sector is
+/// told so, and the change goes on (it writes the counts it works out).
+#[test]
+fn right_counts_are_left_alone_and_a_full_journal_is_told() {
+    for (medium, refuse, lines) in [
+        (volume("w_default"), false, 0),
+        (stale("w_default"), true, 1),
+    ] {
+        let kept = Arc::new(Kept {
+            refuse,
+            ..Kept::default()
+        });
+        make_folder(medium.clone(), kept.clone()).expect("the change");
+        assert!(kept.saved.lock().unwrap().is_empty());
+        assert_eq!(kept.lines.lock().unwrap().len(), lines, "{refuse}");
+        assert_clean(&open(medium), "after");
+    }
+}
+
+/// A cut at any write leaves at worst the stale counts there were; once the
+/// change is there, the counts are right.
+#[test]
+fn a_cut_during_a_repair_loses_nothing() {
+    let base = stale("w_default");
+    let counting = Arc::new(CutDevice::counting(base.copy()));
+    make_folder(counting.clone(), Arc::default()).expect("uncut");
+    for point in cut_points(counting.writes()) {
+        for mode in MODES {
+            let medium = base.copy();
+            let device = Arc::new(CutDevice::new(medium.clone(), point, mode));
+            let _ = make_folder(device, Arc::default());
+            let fs = open(medium.copy());
+            let made = listing(&fs, fs.root()).iter().any(|e| e.0 == "made");
+            let problems = fs.check().unwrap().problems;
+            let only_counts = problems.iter().all(|p| {
+                p.message.contains("sb_fdblocks") || p.message.starts_with("superblock inodes")
+            });
+            assert!(only_counts, "{point} {mode:?}: {problems:?}");
+            assert!(
+                !made || problems.is_empty(),
+                "{point} {mode:?}: changed but not repaired"
+            );
+        }
+    }
 }
