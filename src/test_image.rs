@@ -28,6 +28,15 @@ pub fn pat(n: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// The kernel-made realtime pair (`fixtures/make_rt_fixtures.sh`): the data
+/// device and the device its realtime files are on, which has no superblock.
+pub fn realtime_images() -> (Arc<Sparse>, Arc<Sparse>) {
+    (
+        load_packed(include_bytes!("fixtures/rt_data.pack.zst")),
+        load_packed(include_bytes!("fixtures/rt_dev.pack.zst")),
+    )
+}
+
 /// A large image kept as its non-zero runs.
 pub struct Sparse {
     len: u64,

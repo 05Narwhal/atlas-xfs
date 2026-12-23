@@ -15,7 +15,7 @@ const XFS_READ: &[Cell] = &[
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
         Cell::new(F::Acls, L::GeneratedImages)
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
-        Cell::new(F::MultiDevice, L::GeneratedImages).proof("test:realtime_files_read_through_the_realtime_device").note("a volume with a realtime section keeps its realtime files on a second device: mount_with_realtime reads them (holes and unwritten extents too); without it the volume mounts and those files are refused by name. Disk Atlas does not yet ask for that device"),
+        Cell::new(F::MultiDevice, L::GeneratedImages).proof("test:realtime_files_read_through_the_realtime_device").note("a volume with a realtime section keeps its realtime files on a second device: mount_with_realtime reads them (holes and unwritten extents too); without it the volume mounts and those files are refused by name. Disk Atlas asks for that device in the volume menu"),
         Cell::new(F::Compression, L::NotApplicable),
         Cell::new(F::Encryption, L::NotApplicable).note("XFS has no encryption feature; an encrypted volume is a layer below it (LUKS)"),
 ];
