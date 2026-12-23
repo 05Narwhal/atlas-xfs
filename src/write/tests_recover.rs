@@ -144,8 +144,16 @@ macro_rules! replayed {
     };
 }
 
-// Files made, changed, renamed and removed, new inode chunks.
-replayed!(a_linux_log_reads_as_the_kernel_recovers_it, "basic");
+/// Files made, changed, renamed and removed, new inode chunks. Written out,
+/// not made by the macro: an application's capability list names it as its
+/// proof and looks for the function.
+#[test]
+fn a_linux_log_reads_as_the_kernel_recovers_it() {
+    replayed(
+        include_bytes!("../fixtures/replay/basic.pack.zst"),
+        include_bytes!("../fixtures/replay/basic.manifest.zst"),
+    );
+}
 // A file's extent list turned into a tree, with its root in the inode.
 replayed!(
     a_logged_extent_tree_root_reads_as_the_kernel_recovers_it,
