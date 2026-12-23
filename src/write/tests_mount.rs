@@ -1050,3 +1050,47 @@ fn a_volume_with_a_changed_uuid_is_written_with_its_meta_uuid() {
         Some(named_acl())
     );
 }
+
+/// A list too large for one leaf block needs the node form, which is not
+/// written. The writer works in buffers, so nothing of the refused change may
+/// reach the volume: the list stays as it was, the volume checks clean, and the file can still be removed.
+#[test]
+fn an_attribute_list_too_large_for_a_leaf_is_refused_and_nothing_changes() {
+    let image = Overlay::new(fixture("w_default"));
+    let fs = open(image.clone());
+    let file = fs
+        .create_file(
+            fs.root(),
+            "many",
+            &mut std::io::empty(),
+            0,
+            &NewTimes::default(),
+            &mut go,
+        )
+        .unwrap();
+    // One large value in remote blocks, then small ones until the leaf is full.
+    let large = vec![7u8; 9000];
+    put(&fs, file, "user.large", &large).unwrap();
+    let small = [3u8; 100];
+    let mut held = 0;
+    let refusal = loop {
+        let before = image.copy();
+        match put(&fs, file, &format!("user.n{held:04}"), &small) {
+            Ok(()) => held += 1,
+            Err(e) => {
+                assert!(image.changed_since(&before).is_empty(), "the refusal wrote");
+                break e;
+            }
+        }
+        assert!(held < 1000, "no limit was reached");
+    };
+    assert!(matches!(refusal, Error::Unsupported(_)), "{refusal}");
+    assert_eq!(fs.xattrs(file).unwrap().len(), held + 1);
+    assert_eq!(
+        fs.read_xattr(file, "user.large", 1 << 16).unwrap(),
+        Some(large)
+    );
+    assert_clean(&fs, "after the refusals");
+    fs.remove(file).unwrap();
+    assert_clean(&fs, "after removing the file");
+}

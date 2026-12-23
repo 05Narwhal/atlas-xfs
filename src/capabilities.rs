@@ -15,7 +15,7 @@ const XFS_READ: &[Cell] = &[
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
         Cell::new(F::Acls, L::GeneratedImages)
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
-        Cell::new(F::MultiDevice, L::GeneratedImages).proof("test:realtime_files_read_through_the_realtime_device").note("a volume with a realtime section keeps its realtime files on a second device: mount_with_realtime reads them (holes and unwritten extents too); without it the volume mounts and those files are refused by name"),
+        Cell::new(F::MultiDevice, L::GeneratedImages).proof("test:realtime_files_read_through_the_realtime_device").note("a volume with a realtime section keeps its realtime files on a second device: mount_with_realtime reads them (holes and unwritten extents too); without it the volume mounts and those files are refused by name. Disk Atlas does not yet ask for that device"),
         Cell::new(F::Compression, L::NotApplicable),
         Cell::new(F::Encryption, L::NotApplicable).note("XFS has no encryption feature; an encrypted volume is a layer below it (LUKS)"),
 ];
@@ -29,7 +29,7 @@ const XFS_WRITE: &[Cell] = &[
     Cell::new(F::Overwrite, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::HardLinks, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::SymLinks, L::GeneratedImages).proof("release:XFS"),
-    Cell::new(F::Xattrs, L::GeneratedImages).proof("release:XFS"),
+    Cell::new(F::Xattrs, L::GeneratedImages).proof("release:XFS").note("a list that does not fit one leaf block (hundreds of attributes, or about 140 hard links on a volume with parent pointers) needs the node form, which is not written: adding to it is refused"),
     Cell::new(F::Acls, L::GeneratedImages)
         .proof("test:an_access_list_and_the_mode_stay_in_step")
         .note("set, removed and followed by chmod; a new file does not inherit its folder's default list"),
