@@ -112,32 +112,47 @@ fn a_volume_with_a_log_only_linux_can_replay_is_refused_and_left_untouched() {
     );
 }
 
-/// The reader looks at the log: Linux's unclosed log is reported and the
-/// volume reads as it is on the disk; this crate's own unclosed log (a cut
-/// after the log was written, before the blocks were) is taken in, in
-/// memory, and not one byte is written.
+/// The reader looks at the log: Linux's unclosed log and this crate's own (a
+/// cut after the log was written, before the blocks were) are both taken in,
+/// in memory, and not one byte is written.
 #[test]
-fn the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own() {
-    use atlas_fs_core::fs::{FileSystem, JournalState};
+fn the_reader_takes_in_a_linux_log_and_its_own() {
+    use atlas_fs_core::fs::{FileSystem, JournalState, Stream};
 
-    let names = |fs: &crate::Xfs| {
-        let mut stream = fs.read_dir(fs.root()).unwrap();
+    let names_of = |fs: &crate::Xfs, dir| {
+        let mut stream = fs.read_dir(dir).unwrap();
         let mut batch = atlas_fs_core::fs::DirBatch::new();
         while stream.next_batch(&mut batch, 64).unwrap() == atlas_fs_core::fs::DirProgress::More {}
-        batch.iter().map(|e| e.name.to_string()).collect::<Vec<_>>()
+        let mut names = batch.iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+        names.sort();
+        names
     };
+    let names = |fs: &crate::Xfs| names_of(fs, fs.root());
 
-    // Linux's: reported, read as it is.
+    // Linux's: what `make_log_fixtures.sh` did before the shutdown.
     let image = kernel_dirty();
+    let before = image.copy();
     let fs = crate::mount(image.clone()).unwrap();
     assert!(
-        matches!(&fs.info().journal, Some(JournalState::NotReplayed { reason }) if reason.contains("Linux can replay")),
+        matches!(fs.info().journal, Some(JournalState::Replayed { .. })),
         "{:?}",
         fs.info().journal
     );
-    // On the disk the kernel's own changes are still in its log: the root
-    // is empty here, which is the stale picture the report warns about.
-    assert!(names(&fs).is_empty());
+    assert_eq!(names(&fs), ["after", "before"]);
+    let after = fs.lookup(fs.root(), "after").unwrap().unwrap();
+    assert_eq!(names_of(&fs, after).len(), 22);
+    let moved = fs.lookup(after, "moved.txt").unwrap().unwrap();
+    let data = fs.open(moved, Stream::Data).unwrap();
+    assert_eq!(data.len(), 5);
+    let noted = fs.lookup(after, "f2.txt").unwrap().unwrap();
+    assert_eq!(
+        fs.read_xattr(noted, "user.note", 64).unwrap().as_deref(),
+        Some(&b"hello"[..])
+    );
+    assert!(
+        image.changed_since(&before).is_empty(),
+        "the volume changed"
+    );
 
     // Ours: the log written, the blocks not.
     let image = super::tests::Overlay::new(super::tests::fixture("w_default"));

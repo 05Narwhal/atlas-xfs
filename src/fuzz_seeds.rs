@@ -79,9 +79,10 @@ impl LogBase {
 }
 
 /// The volumes whose log the `xfs_log` target damages: the log the kernel
-/// wrote and never closed (`l_dirty`), and two writable volumes with an
-/// unclosed log of this crate's own (512 byte and 4 KiB sectors).
-pub fn log_bases() -> [LogBase; 3] {
+/// wrote and never closed (`l_dirty`), two writable volumes with an unclosed
+/// log of this crate's own (512 byte and 4 KiB sectors), and a kernel log of
+/// 256 KiB log buffers (extended record headers).
+pub fn log_bases() -> [LogBase; 4] {
     use super::test_image::{Overlay, Pieces, load_packed};
     use super::write::inode::{S_IFDIR, S_IFREG, Time};
     use super::write::space::Space;
@@ -131,6 +132,11 @@ pub fn log_bases() -> [LogBase; 3] {
         ),
         base("own", first, first_changes),
         base("own-4k", sector4k, sector4k_changes),
+        base(
+            "kernel-big",
+            load_packed(include_bytes!("fixtures/replay/big-torn.pack.zst")),
+            Pieces::new(),
+        ),
     ]
 }
 
@@ -178,26 +184,50 @@ pub fn reseal(block: &mut [u8], sector: usize) {
     }
 }
 
-/// Puts the checksum of a log record right: `header` is its first 512 bytes,
-/// `data` what follows.
-pub fn reseal_record(header: &mut [u8], data: &[u8]) {
-    let Some(len) = header
-        .get(12..16)
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_be_bytes)
-    else {
-        return;
+/// Header blocks of a record whose log buffer is `size` bytes: one for every
+/// 32 KiB, eight at most.
+fn record_headers(header: &[u8]) -> (usize, usize) {
+    let field = |at: usize| {
+        header
+            .get(at..at.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_be_bytes)
     };
+    let size = field(320).min(256 * 1024);
+    let len = field(12).min(256 * 1024);
+    (
+        size.div_ceil(32 * 1024).max(1) as usize,
+        usize::try_from(len).unwrap_or(0),
+    )
+}
+
+/// The 512 byte blocks after a record header that its checksum reads: the
+/// extended headers and the data.
+pub fn record_span(header: &[u8]) -> usize {
+    let (headers, len) = record_headers(header);
+    headers.saturating_sub(1).saturating_add(len.div_ceil(512))
+}
+
+/// Puts the checksum of a log record right: `header` is its first 512 bytes,
+/// `following` the [`record_span`] blocks after it.
+pub fn reseal_record(header: &mut [u8], following: &[u8]) {
+    let (headers, len) = record_headers(header);
+    let split = headers.saturating_sub(1).saturating_mul(512);
+    let (ext, data) = following.split_at(split.min(following.len()));
     let mut crc = crate::crc::Crc::new();
     let mut zeroed = header.get(..328).unwrap_or(&[]).to_vec();
     if let Some(field) = zeroed.get_mut(32..36) {
         field.fill(0);
     }
     crc.add(&zeroed);
-    crc.add(
-        data.get(..usize::try_from(len).unwrap_or(0))
-            .unwrap_or(data),
-    );
+    // The extended headers the data needs: their cycle and saved words.
+    for h in ext
+        .chunks(512)
+        .take(len.div_ceil(32 * 1024).saturating_sub(1))
+    {
+        crc.add(h.get(..260).unwrap_or(h));
+    }
+    crc.add(data.get(..len).unwrap_or(data));
     if let Some(field) = header.get_mut(32..36) {
         field.copy_from_slice(&crc.finish().to_le_bytes());
     }
@@ -266,9 +296,8 @@ mod tests {
         seed
     }
 
-    /// Every base has a log its seed holds whole, and the reader reports what
-    /// the seeds are meant to start from: the kernel's as not replayed, this
-    /// crate's own as replayed.
+    /// Every base has a log its seed holds whole, and the reader takes each of
+    /// them in, the kernel's and this crate's own.
     #[test]
     fn log_seeds_are_whole_and_dirty() {
         for (index, base) in log_bases().iter().enumerate() {
@@ -281,12 +310,11 @@ mod tests {
             );
             let volume = crate::mount(base.overlay(false)).expect("mounts");
             let journal = volume.info().journal.clone();
-            let as_expected = if index == 0 {
-                matches!(journal, Some(JournalState::NotReplayed { .. }))
-            } else {
-                matches!(journal, Some(JournalState::Replayed { .. }))
-            };
-            assert!(as_expected, "{}: {journal:?}", base.name);
+            assert!(
+                matches!(journal, Some(JournalState::Replayed { .. })),
+                "{}: {journal:?}",
+                base.name
+            );
         }
     }
 

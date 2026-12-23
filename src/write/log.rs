@@ -290,13 +290,22 @@ impl Log {
         self
     }
 
+    /// Length of the log in 512 byte units.
+    pub(super) fn bb(&self) -> u64 {
+        self.bb
+    }
+
+    pub(super) fn uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+
     /// The cycle, the head and the length in 512 byte units.
     #[cfg(test)]
     pub fn position(&self) -> (u32, u64, u64) {
         (self.cycle, self.head, self.bb)
     }
 
-    fn read(&self, block: u64, count: u64) -> Result<Vec<u8>> {
+    pub(super) fn read(&self, block: u64, count: u64) -> Result<Vec<u8>> {
         let len = usize::try_from(count.saturating_mul(BB as u64))
             .map_err(|_| invalid("log record", count))?;
         let mut out = vec![0u8; len];
@@ -314,11 +323,11 @@ impl Log {
     }
 
     /// Block `block` of a log that goes round.
-    fn wrapped(&self, block: u64) -> u64 {
+    pub(super) fn wrapped(&self, block: u64) -> u64 {
         block.checked_rem(self.bb).unwrap_or(0)
     }
 
-    fn cycle_at(&self, block: u64) -> Result<u32> {
+    pub(super) fn cycle_at(&self, block: u64) -> Result<u32> {
         let mut w = [0u8; 8];
         self.target.read_at(
             self.start.saturating_add(block.saturating_mul(BB as u64)),
@@ -383,7 +392,7 @@ impl Log {
     }
 
     /// The block of the last record header before `head`.
-    fn last_header(&self, head: u64) -> Result<u64> {
+    pub(super) fn last_header(&self, head: u64) -> Result<u64> {
         const STEP: u64 = 128;
         // A record is at most `MAX_RECORD` bytes after its header (and the
         // extra headers of a large one): a header further back than this
@@ -416,7 +425,7 @@ impl Log {
     }
 
     /// Whether a record header and its first data block are an unmount record.
-    fn is_unmount(blocks: &[u8]) -> Result<bool> {
+    pub(super) fn is_unmount(blocks: &[u8]) -> Result<bool> {
         if be32(blocks, 0)? != MAGIC {
             return Ok(false);
         }

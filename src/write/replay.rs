@@ -3,10 +3,10 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The log as the reader sees it. `mount` never writes: a log this crate
-//! wrote itself and never closed (a cut during a write) is taken in on the
-//! fly, in memory, so that the volume reads as it will after Linux or the
-//! writer has replayed it. A log only Linux can replay is reported, and the
+//! The log as the reader sees it. `mount` never writes: a log never closed,
+//! this crate's own (a cut during a write) or one Linux wrote (a crash), is
+//! taken in on the fly, in memory, so that the volume reads as it will after
+//! Linux has replayed it. A log that cannot be taken in is reported, and the
 //! volume is read as it is on the disk.
 
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 
 use super::geo::{Geo, sb_at};
 use super::log::{Log, State};
+use super::recover::{self, Outcome};
 use super::space::replayed_sectors;
 use crate::bytes::{be32, be64};
 use crate::invalid;
@@ -147,18 +148,51 @@ pub(crate) fn open(
                         transactions: count,
                         stopped_early: false,
                     };
-                    (
-                        Arc::new(Replayed {
-                            base: source,
-                            unit,
-                            sectors,
-                        }),
-                        state,
-                    )
+                    overlay(source, sectors, state)
                 }
                 Err(e) => not_replayed(source, &e),
             }
         }
+        // Not only this crate's own records: the kernel's log.
+        Err(e) if v5 => match recover::replay(&*source, &log, &geo) {
+            Ok(Outcome::Clean) => (source, JournalState::Clean),
+            Ok(Outcome::Own) => not_replayed(source, &e),
+            Ok(Outcome::Replayed {
+                sectors,
+                transactions,
+                partial,
+            }) => {
+                let state = match partial {
+                    Some(reason) => JournalState::Partial {
+                        transactions,
+                        reason: reason.to_owned(),
+                    },
+                    None => JournalState::Replayed {
+                        transactions,
+                        stopped_early: false,
+                    },
+                };
+                overlay(source, sectors, state)
+            }
+            Err(k) => not_replayed(source, &k),
+        },
         Err(e) => not_replayed(source, &e),
     }
+}
+
+/// `source` with the replayed sectors laid over it.
+fn overlay(
+    source: Arc<dyn BlockSource>,
+    sectors: BTreeMap<u64, Vec<u8>>,
+    state: JournalState,
+) -> (Arc<dyn BlockSource>, JournalState) {
+    let unit = u64::from(source.sector_size().max(512));
+    (
+        Arc::new(Replayed {
+            base: source,
+            unit,
+            sectors,
+        }),
+        state,
+    )
 }

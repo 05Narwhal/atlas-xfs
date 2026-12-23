@@ -27,6 +27,8 @@ zstd = { version = "0.14", default-features = false, optional = true }
 atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core", features = ["testkit"] }
 # The packed test images.
 zstd = { version = "0.14", default-features = false }
+# Content hashes of the replay tests (the kernel's manifests are sha256sum).
+sha2 = { version = "0.11", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

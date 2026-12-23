@@ -81,8 +81,8 @@ use std::sync::{Arc, Mutex};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
-    DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, Metadata, NodeId,
-    NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo, XattrInfo,
+    DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, JournalState,
+    Metadata, NodeId, NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
 
@@ -234,9 +234,19 @@ pub fn mount_with_realtime(
             ));
         }
     }
-    // The log: the volume's own unclosed log is taken in, in memory; one only
-    // Linux can replay is reported, and the volume reads as it is.
+    // The log: an unclosed log is taken in, in memory; one that cannot be is
+    // reported, and the volume reads as it is.
     let (source, journal) = write::replay::open(source, &head, sb.geo.v5);
+    // The superblock itself may have changed in the log (label, counts).
+    let sb = if matches!(
+        journal,
+        JournalState::Clean | JournalState::NotReplayed { .. }
+    ) {
+        sb
+    } else {
+        source.read_at(0, &mut head)?;
+        Superblock::parse(&head)?
+    };
     let inner = Inner {
         source,
         rt: realtime,

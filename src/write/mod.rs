@@ -30,6 +30,7 @@ pub(crate) mod inode;
 pub(crate) mod log;
 pub(crate) mod mount;
 pub(crate) mod names;
+pub(crate) mod recover;
 pub(crate) mod refcount;
 pub(crate) mod replay;
 pub(crate) mod rmap;
@@ -45,6 +46,8 @@ mod tests_mount;
 mod tests_names;
 #[cfg(test)]
 mod tests_outside;
+#[cfg(test)]
+mod tests_recover;
 pub(crate) mod walk;
 
 fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {

@@ -10,7 +10,7 @@ use atlas_fs_core::capability::{Capabilities, Cell, Feature as F, Kind, Level as
 const XFS_READ: &[Cell] = &[
         Cell::new(F::Browse, L::GeneratedImages).proof("release:XFS"),
         Cell::new(F::ReadData, L::GeneratedImages).proof("release:XFS"),
-        Cell::new(F::Journal, L::Partial).proof("test:the_reader_reports_a_log_only_linux_can_replay_and_takes_in_its_own").note("the log is looked at on every mount: this crate's own unclosed log is taken in, in memory; a log the kernel wrote is reported (JournalState::NotReplayed) and not applied, so the volume shows the state before its last changes"),
+        Cell::new(F::Journal, L::GeneratedImages).proof("test:a_linux_log_reads_as_the_kernel_recovers_it").note("an unclosed log is taken in on every mount, in memory: this crate's own and one Linux wrote on a version 5 volume; an unfinished block mapping, attribute or exchange intent makes the state partial; version 4 and external logs are reported, not replayed"),
         Cell::new(F::Xattrs, L::GeneratedImages)
             .proof("test:attributes_and_acls_the_kernel_wrote_read_as_getfattr_shows_them"),
         Cell::new(F::Acls, L::GeneratedImages)
