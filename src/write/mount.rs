@@ -186,7 +186,7 @@ fn vacant(space: &mut Space, dir: &Inode, name: &str) -> Result<()> {
 }
 
 /// The entry of `dir` that shows as `shown`; with `want`, the one naming
-/// that node.
+/// that node. Without it, two names that look the same cannot be picked.
 fn entry_shown(
     space: &mut Space,
     dir: &Inode,
@@ -199,10 +199,17 @@ fn entry_shown(
     {
         return Ok(Some(e));
     }
-    Ok(space
+    let mut found = space
         .dir_entries(dir)?
         .into_iter()
-        .find(|e| wanted(e) && String::from_utf8_lossy(&e.name) == shown))
+        .filter(|e| wanted(e) && String::from_utf8_lossy(&e.name) == shown);
+    let first = found.next();
+    if want.is_none() && found.next().is_some() {
+        return Err(invalid_name(
+            "two names here look the same: neither can be picked",
+        ));
+    }
+    Ok(first)
 }
 
 /// The folder and entry that name `item`: where it was last seen, else what
@@ -548,6 +555,43 @@ fn unname(space: &mut Space, dir: u64, entry: &DirEntry) -> Result<()> {
     Ok(())
 }
 
+/// Moves `entry` of folder `from`, which names `item`, to `new_name` in
+/// `new_parent`.
+fn move_entry(
+    s: &mut Space,
+    item: &Inode,
+    from: u64,
+    entry: &DirEntry,
+    new_parent: NodeId,
+    new_name: &str,
+) -> Result<()> {
+    let target = folder(s, new_parent)?;
+    let name = valid_name(new_name)?;
+    if from == new_parent.0 && entry.name == name {
+        return Ok(());
+    }
+    if item.is_dir() {
+        let mut up = target.clone();
+        let mut steps = 0u32;
+        loop {
+            if up.ino == item.ino {
+                return Err(invalid_name("a folder cannot move into itself"));
+            }
+            if up.ino == s.geo.root_ino {
+                break;
+            }
+            steps = steps.saturating_add(1);
+            if steps > MAX_DEPTH {
+                return Err(other("folders that never reach the top"));
+            }
+            let next = s.dir_parent(&up)?;
+            up = folder(s, NodeId(next))?;
+        }
+    }
+    vacant(s, &target, new_name)?;
+    s.rename_node(from, &entry.name, new_parent.0, name, now())
+}
+
 /// A folder listing that remembers where it saw each node.
 struct Listing {
     inner: Box<dyn DirStream>,
@@ -794,33 +838,28 @@ impl FileSystemWrite for XfsWrite {
         self.change(|s| {
             let item = node(s, id)?;
             let (from, entry) = locate(s, &self.names, &item)?;
-            let target = folder(s, new_parent)?;
-            let name = valid_name(new_name)?;
-            if from == new_parent.0 && entry.name == name {
-                return Ok(());
-            }
-            if item.is_dir() {
-                let mut up = target.clone();
-                let mut steps = 0u32;
-                loop {
-                    if up.ino == item.ino {
-                        return Err(invalid_name("a folder cannot move into itself"));
-                    }
-                    if up.ino == s.geo.root_ino {
-                        break;
-                    }
-                    steps = steps.saturating_add(1);
-                    if steps > MAX_DEPTH {
-                        return Err(other("folders that never reach the top"));
-                    }
-                    let next = s.dir_parent(&up)?;
-                    up = folder(s, NodeId(next))?;
-                }
-            }
-            vacant(s, &target, new_name)?;
-            s.rename_node(from, &entry.name, new_parent.0, name, now())
+            move_entry(s, &item, from, &entry, new_parent, new_name)
         })?;
         note(&self.names, id.0, new_parent.0, new_name);
+        Ok(())
+    }
+
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        let moved = self.change(|s| {
+            let dir = folder(s, parent)?;
+            let entry =
+                entry_shown(s, &dir, name, None)?.ok_or(Error::NotFound { node: parent.0 })?;
+            let item = node(s, NodeId(entry.ino))?;
+            move_entry(s, &item, parent.0, &entry, new_parent, new_name)?;
+            Ok(entry.ino)
+        })?;
+        note(&self.names, moved, new_parent.0, new_name);
         Ok(())
     }
 

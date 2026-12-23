@@ -401,6 +401,43 @@ fn every_operation_reads_back_and_passes_the_check() {
     }
 }
 
+#[test]
+fn one_name_of_a_linked_file_is_renamed_whichever_was_listed_last() {
+    for name in FIXTURES {
+        let fs = open(volume(name));
+        let root = fs.root();
+        let a = fs.create_dir(root, "a", &NewTimes::default()).unwrap();
+        let data = Data { len: 3000, seed: 5 };
+        let f = create(&fs, a, "first", data).unwrap();
+        fs.link(f, root, "second").unwrap();
+        for (dir, old, other_dir, other) in
+            [(a, "first", root, "second"), (root, "second", a, "first")]
+        {
+            // The other name is the one seen last, under the same node.
+            assert_eq!(fs.lookup(dir, old).unwrap(), Some(f), "{name}");
+            assert_eq!(fs.lookup(other_dir, other).unwrap(), Some(f), "{name}");
+            let new = format!("{old} renamed");
+            fs.rename_name(dir, old, dir, &new).unwrap();
+            assert_eq!(fs.lookup(dir, old).unwrap(), None, "{name}: {old}");
+            assert_eq!(fs.lookup(dir, &new).unwrap(), Some(f), "{name}");
+            assert_eq!(fs.lookup(other_dir, other).unwrap(), Some(f), "{name}");
+            assert_clean(&fs, &format!("{name}: {old} renamed"));
+            fs.rename_name(dir, &new, dir, old).unwrap();
+        }
+        assert!(matches!(
+            fs.rename_name(a, "first", root, "second"),
+            Err(Error::AlreadyExists { .. })
+        ));
+        assert!(matches!(
+            fs.rename_name(a, "missing", root, "x"),
+            Err(Error::NotFound { .. })
+        ));
+        fs.rename_name(root, "a", root, "moved").unwrap();
+        assert_eq!(read(&fs, at(&fs, "moved/first")), data.bytes(), "{name}");
+        assert_clean(&fs, &format!("{name}: after"));
+    }
+}
+
 /// Runs `step` on a writable mount of `device` and closes it.
 fn run(device: Arc<dyn BlockTarget>, step: &dyn Fn(&XfsWrite) -> Result<()>) -> Result<()> {
     let fs = mount_writable(device, WriteOptions::default())?;
