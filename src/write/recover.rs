@@ -365,7 +365,10 @@ fn transactions(log: &Log) -> Result<Option<Vec<Trans>>> {
         match walk(log, tail, head)? {
             Walk::Done(t) => return Ok(Some(t)),
             // Only the writes in flight when it stopped can be half done.
-            Walk::Cut(at) if distance(log, at, head) <= WINDOW => head = at,
+            // A head at block 0 is the end of the log.
+            Walk::Cut(at) if distance(log, at, head) <= WINDOW => {
+                head = if at == 0 { log.bb() } else { at };
+            }
             Walk::Cut(_) => return Err(damaged()),
         }
     }
@@ -522,7 +525,7 @@ struct Replay<'a> {
     geo: &'a Geo,
     vol: Overlay<'a>,
     /// Buffers freed later in the log: how many cancel items are still ahead.
-    cancelled: HashMap<(u64, usize), u32>,
+    cancelled: BTreeMap<(u64, usize), u32>,
     /// Buffers changed, by byte offset, whose checksums are computed last.
     changed: BTreeMap<u64, usize>,
     /// Intents with no done item yet, by identifier and item type.
@@ -605,9 +608,11 @@ impl Replay<'_> {
         let first = start >> 9;
         let after = first.saturating_add(bytes >> 9);
         // A chunk whose blocks were freed later holds something else now.
-        let freed = self.cancelled.iter().any(|(&(blkno, len), &n)| {
-            n > 0 && blkno < after && blkno.saturating_add(len as u64 >> 9) > first
-        });
+        let from = first.saturating_sub(u64::from(MAX_BUF_BB));
+        let freed = self
+            .cancelled
+            .range((from, 0)..(after, 0))
+            .any(|(&(blkno, len), &n)| n > 0 && blkno.saturating_add(len as u64 >> 9) > first);
         if freed {
             return Ok(());
         }
@@ -918,7 +923,7 @@ pub(crate) fn replay(source: &dyn BlockSource, log: &Log, geo: &Geo) -> Result<O
                 .min(source.len()),
             sectors: BTreeMap::new(),
         },
-        cancelled: HashMap::new(),
+        cancelled: BTreeMap::new(),
         changed: BTreeMap::new(),
         open: HashSet::new(),
         partial: None,
