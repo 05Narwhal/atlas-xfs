@@ -262,3 +262,51 @@ fn a_volume_with_a_realtime_section_is_refused_for_writing_and_left_untouched() 
     }
     assert!(image.changed_since(&before).is_empty());
 }
+
+/// A head whose nearest record header lies further back than any record can
+/// reach is not a log of ours: the search stops at its bound, the writer
+/// refuses, and the reader does not call the log clean (the real header is
+/// still there, far behind).
+#[test]
+fn a_record_header_beyond_the_search_bound_is_not_taken() {
+    use atlas_fs_core::error::Error;
+    use atlas_fs_core::fs::{FileSystem, JournalState};
+
+    let image = super::tests::Overlay::new(crate::test_image::load_packed(include_bytes!(
+        "../fixtures/l_clean5.pack.zst"
+    )));
+    let mut head = [0u8; 4096];
+    image.read_at(0, &mut head).unwrap();
+    let geo = super::geo::Geo::for_log(&head).unwrap();
+    let mut first = [0u8; 512];
+    image.read_at(geo.log_start, &mut first).unwrap();
+    // The cycle number of the first block: in a header it follows the magic.
+    assert!(first.iter().any(|b| *b != 0), "the fixture's log is empty");
+    let at = if first[..4] == 0xFEED_BABE_u32.to_be_bytes() {
+        4
+    } else {
+        0
+    };
+    let mut filler = [0u8; 512];
+    filler[..4].copy_from_slice(&first[at..at + 4]);
+    // The longest a record reaches back (the bound) and some more, ending at
+    // the end of the log, which makes that the head.
+    let blocks = 2 * (1u64 << 20) / 512 + 512;
+    assert!(geo.log_bb > blocks + 1024, "the fixture's log is too small");
+    for n in geo.log_bb - blocks..geo.log_bb {
+        image.write_at(geo.log_start + n * 512, &filler).unwrap();
+    }
+    let before = image.copy();
+    let target: Arc<dyn BlockTarget> = image.clone();
+    match super::mount::mount_writable(target, super::mount::WriteOptions::default()) {
+        Err(Error::ReadOnly { reason }) => assert!(reason.contains("Linux can replay"), "{reason}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(image.changed_since(&before).is_empty());
+    let fs = crate::mount(image.clone()).unwrap();
+    assert!(
+        matches!(fs.info().journal, Some(JournalState::NotReplayed { .. })),
+        "{:?}",
+        fs.info().journal
+    );
+}
