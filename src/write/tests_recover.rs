@@ -303,6 +303,54 @@ fn free_space_after_a_replay_is_the_kernels() {
     }
 }
 
+/// Linux trims a damaged record only among the last eight and refuses to
+/// mount with one further back (measured on kernel 7.2): so does the replay,
+/// which must not drop the rest of a log and call the volume replayed.
+#[test]
+fn a_damaged_record_is_trimmed_only_where_linux_trims_it() {
+    let base = load_packed(include_bytes!("../fixtures/replay/intents.pack.zst"));
+    let mut head = vec![0u8; 4096];
+    base.read_at(0, &mut head).unwrap();
+    let geo = Geo::for_log(&head).unwrap();
+    let blocks = u32::from_be_bytes(head[96..100].try_into().unwrap());
+    let mut log = vec![0u8; blocks as usize * geo.block_size as usize];
+    base.read_at(geo.log_start, &mut log).unwrap();
+    let mut records: Vec<(u64, u64)> = log
+        .chunks(512)
+        .enumerate()
+        .filter(|(i, s)| {
+            s.starts_with(&[0xFE, 0xED, 0xBA, 0xBE]) && s[20..24] == (*i as u32).to_be_bytes()
+        })
+        .map(|(i, s)| (u64::from_be_bytes(s[16..24].try_into().unwrap()), i as u64))
+        .collect();
+    records.sort_unstable();
+    let damaged = |from_the_end: usize| {
+        let at = geo.log_start + (records[records.len() - from_the_end].1 + 1) * 512;
+        let mut sector = [0u8; 512];
+        base.read_at(at, &mut sector).unwrap();
+        sector[100] ^= 0xFF;
+        let image = Overlay::new(base.clone());
+        image.write_at(at, &sector).unwrap();
+        mount(image).unwrap().info().journal.clone().unwrap()
+    };
+    let eighth = damaged(8);
+    assert!(
+        matches!(
+            eighth,
+            JournalState::Replayed {
+                stopped_early: true,
+                ..
+            }
+        ),
+        "{eighth:?}"
+    );
+    let ninth = damaged(9);
+    assert!(
+        matches!(ninth, JournalState::NotReplayed { .. }),
+        "{ninth:?}"
+    );
+}
+
 /// Every `<name>.crash.img` of `ATLAS_XFS_LOG_DIR` against `<name>.manifest`
 /// (the harness in `disk-atlas-testing/y5-l/xfs-log`).
 #[test]
