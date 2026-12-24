@@ -1211,48 +1211,160 @@ fn a_volume_with_a_changed_uuid_is_written_with_its_meta_uuid() {
     );
 }
 
-/// A list too large for one leaf block needs the node form, which is not
-/// written. The writer works in buffers, so nothing of the refused change may
-/// reach the volume: the list stays as it was, the volume checks clean, and the file can still be removed.
+/// A list that outgrows one leaf block goes into leaves under a root node,
+/// grows, and comes back to one leaf and to the inode; every cut of a change
+/// to such a list leaves the list before it or after it.
 #[test]
-fn an_attribute_list_too_large_for_a_leaf_is_refused_and_nothing_changes() {
+fn an_attribute_list_grows_into_the_node_form_and_back() {
     let image = Overlay::new(fixture("w_default"));
     let fs = open(image.clone());
-    let file = fs
-        .create_file(
-            fs.root(),
-            "many",
-            &mut std::io::empty(),
-            0,
-            &NewTimes::default(),
-            &mut go,
-        )
-        .unwrap();
-    // One large value in remote blocks, then small ones until the leaf is full.
+    let file = create(&fs, fs.root(), "many", Data { len: 1, seed: 1 }).unwrap();
     let large = vec![7u8; 9000];
     put(&fs, file, "user.large", &large).unwrap();
-    let small = [3u8; 100];
-    let mut held = 0;
-    let refusal = loop {
-        let before = image.copy();
-        match put(&fs, file, &format!("user.n{held:04}"), &small) {
-            Ok(()) => held += 1,
-            Err(e) => {
-                assert!(image.changed_since(&before).is_empty(), "the refusal wrote");
-                break e;
-            }
+    let small = |i: usize| vec![u8::try_from(i % 251).unwrap(); 100];
+    for i in 0..300 {
+        put(&fs, file, &format!("user.n{i:04}"), &small(i)).unwrap();
+    }
+    assert_eq!(fs.xattrs(file).unwrap().len(), 301);
+    assert_clean(&fs, "grown");
+    keep_repair("attr-node.img", &image);
+    assert_eq!(
+        fs.read_xattr(file, "user.large", 1 << 16).unwrap(),
+        Some(large.clone())
+    );
+
+    let names = |t: Arc<dyn BlockTarget>| {
+        let read = crate::mount(t).unwrap();
+        let found = read.lookup(read.root(), "many").unwrap().unwrap();
+        let mut names: Vec<String> = read
+            .xattrs(found)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.name)
+            .collect();
+        names.sort();
+        for n in &names {
+            assert!(read.read_xattr(found, n, 1 << 16).unwrap().is_some(), "{n}");
         }
-        assert!(held < 1000, "no limit was reached");
+        names
     };
-    assert!(matches!(refusal, Error::Unsupported(_)), "{refusal}");
-    assert_eq!(fs.xattrs(file).unwrap().len(), held + 1);
+    fs.close().unwrap();
+    let before = names(image.clone());
+    // A change in the middle of the hash order rewrites several leaves.
+    let after_image = image.copy();
+    let changed = open(after_image.clone());
+    put(&changed, file, "user.n0150", &[9u8; 2000]).unwrap();
+    put(&changed, file, "user.added", &[1u8; 3000]).unwrap();
+    assert_clean(&changed, "changed");
+    assert_eq!(
+        changed.read_xattr(file, "user.n0150", 1 << 16).unwrap(),
+        Some(vec![9u8; 2000])
+    );
+    changed.close().unwrap();
+    assert_eq!(names(after_image).len(), before.len() + 1);
+    let mut with_added = before.clone();
+    with_added.push("user.added".into());
+    with_added.sort();
+    let counting = Arc::new(CutDevice::counting(image.copy()));
+    put(&open(counting.clone()), file, "user.added", &[1u8; 3000]).unwrap();
+    for mode in MODES {
+        for cut in cut_points(counting.writes()) {
+            let base = image.copy();
+            let device = Arc::new(CutDevice::new(base.clone(), cut, mode));
+            let Ok(fs) = mount_writable(device.clone(), WriteOptions::default()) else {
+                continue;
+            };
+            let done = put(&fs, file, "user.added", &[1u8; 3000]);
+            drop(fs);
+            let again = open(base.clone());
+            assert_clean(&again, &format!("{mode:?} at {cut}"));
+            again.close().unwrap();
+            let got = names(base);
+            assert!(
+                got == before || got == with_added,
+                "{mode:?} at {cut}: {} names, {done:?}",
+                got.len()
+            );
+        }
+    }
+
+    // Back down: one leaf, then the inode.
+    let fs = open(image.clone());
+    let gone: Vec<String> = before
+        .iter()
+        .filter(|n| n.starts_with("user.n"))
+        .cloned()
+        .collect();
+    for (i, name) in gone.iter().enumerate() {
+        fs.remove_xattr(file, name).unwrap();
+        if i == 150 || i + 5 == gone.len() {
+            assert_clean(&fs, "shrinking");
+        }
+    }
+    assert_eq!(fs.xattrs(file).unwrap().len(), 1);
     assert_eq!(
         fs.read_xattr(file, "user.large", 1 << 16).unwrap(),
         Some(large)
     );
-    assert_clean(&fs, "after the refusals");
     fs.remove(file).unwrap();
     assert_clean(&fs, "after removing the file");
+}
+
+/// Two levels of nodes over the leaves: one entry fills each leaf, and names in
+/// hash order change the last leaf only.
+#[test]
+fn an_attribute_tree_with_two_node_levels() {
+    let image = Overlay::new(fixture("w_default"));
+    let fs = open(image.clone());
+    let file = create(&fs, fs.root(), "deeper", Data { len: 1, seed: 1 }).unwrap();
+    let mut names: Vec<String> = (0..520).map(|i| format!("v{i:04}")).collect();
+    names.sort_by_key(|n| super::hash::name_hash(n.as_bytes()));
+    for (i, name) in names.iter().enumerate() {
+        put(
+            &fs,
+            file,
+            &format!("user.{name}"),
+            &[u8::try_from(i % 251).unwrap(); 2500],
+        )
+        .unwrap();
+    }
+    assert_clean(&fs, "two levels");
+    keep_repair("attr-deep.img", &image);
+    assert_eq!(fs.xattrs(file).unwrap().len(), 520);
+    fs.close().unwrap();
+    let read = crate::mount(image.clone()).unwrap();
+    let found = read.lookup(read.root(), "deeper").unwrap().unwrap();
+    for (i, name) in names.iter().enumerate().step_by(97) {
+        let value = read
+            .read_xattr(found, &format!("user.{name}"), 1 << 16)
+            .unwrap();
+        assert_eq!(value, Some(vec![u8::try_from(i % 251).unwrap(); 2500]));
+    }
+    let fs = open(image);
+    fs.remove_xattr(file, &format!("user.{}", names[100]))
+        .unwrap();
+    assert_clean(&fs, "after a removal");
+    fs.remove(file).unwrap();
+    assert_clean(&fs, "after removing the file");
+}
+
+/// Hundreds of names of one file, each with its parent pointer, through the
+/// mounted writer: the image `xfs_repair` and the kernel judge.
+#[test]
+fn hard_links_past_one_leaf_of_parent_pointers() {
+    let image = Overlay::new(fixture("w_default"));
+    let fs = open(image.clone());
+    let dir = fs
+        .create_dir(fs.root(), "x2", &NewTimes::default())
+        .unwrap();
+    let file = create(&fs, dir, "f", Data { len: 1, seed: 1 }).unwrap();
+    for i in 0..600 {
+        fs.link(file, dir, &format!("another_name_{i}")).unwrap();
+    }
+    assert_eq!(fs.link_count(file), 601);
+    assert_clean(&fs, "linked");
+    keep_repair("attr-links.img", &image);
+    fs.close().unwrap();
 }
 
 // ---- repair inside a write ----

@@ -181,6 +181,11 @@ impl Buffers {
         );
     }
 
+    /// What the block at `offset` holds, if it was read or made already.
+    pub fn cached(&self, offset: u64) -> Option<&[u8]> {
+        self.map.get(&offset).map(|b| b.data.as_slice())
+    }
+
     /// A block that stops being metadata: it is not written.
     pub fn forget(&mut self, offset: u64) {
         self.map.remove(&offset);

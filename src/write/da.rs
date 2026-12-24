@@ -141,6 +141,32 @@ impl Space {
         Ok(())
     }
 
+    /// [`Self::put_meta_block`] for a hash index or attribute block that may
+    /// hold the same already: a cached block of this owner that differs in
+    /// its LSN and checksum only is left as it is.
+    pub(crate) fn keep_meta_block(
+        &mut self,
+        owner: u64,
+        map: &Mapping,
+        off: u64,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let offset = self.run_offset(map, off, 1)?;
+        let uuid = self.geo.uuid;
+        let same = self.bufs.cached(offset).is_some_and(|old| {
+            old.len() == data.len()
+                && old.get(..12) == data.get(..12)
+                && old.get(56..) == data.get(56..)
+                && be64(old, INFO.blkno_at).is_ok_and(|v| v == offset / 512)
+                && be64(old, INFO.owner_at).is_ok_and(|v| v == owner)
+                && slice(old, INFO.uuid_at, 16).is_ok_and(|v| v == uuid)
+        });
+        if same {
+            return Ok(());
+        }
+        self.put_meta_block(owner, map, off, 1, INFO, data)
+    }
+
     /// Maps `count` new blocks, together, at file block `off` of a fork.
     pub(crate) fn map_new(
         &mut self,

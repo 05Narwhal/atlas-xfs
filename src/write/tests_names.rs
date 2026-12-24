@@ -689,24 +689,39 @@ fn what_cannot_be_written_is_refused() {
     m.space.discard();
 }
 
+/// Some 140 names of one file fill a leaf of parent pointers: more go into the
+/// node form, and it comes back as they are removed.
 #[test]
-fn parent_pointers_past_one_leaf_are_refused() {
+fn parent_pointers_past_one_leaf_go_into_the_node_form() {
     let disk = Overlay::new(fixture("w_default"));
-    let mut m = Maker::new(disk).unwrap();
+    let mut m = Maker::new(disk.clone()).unwrap();
     m.file("/f", 1, 10).unwrap();
     m.commit().unwrap();
-    let mut refused = None;
-    for i in 0..400 {
-        if let Err(e) = m.link("/f", &format!("/another_name_{i}")) {
-            refused = Some((i, e));
-            break;
-        }
+    for i in 0..600 {
+        m.link("/f", &format!("/another_name_{i}")).unwrap();
         m.commit().unwrap();
     }
-    let (at, error) = refused.expect("a limit");
-    assert!(at > 90, "refused after only {at} links: {error}");
-    m.space.discard();
-    m.commit().unwrap();
+    m.read_back(disk.clone());
+    let check = |disk: &Arc<Overlay>| {
+        use atlas_fs_core::fs::FileSystemWrite as _;
+        let report = super::mount::mount_writable(disk.clone(), Default::default())
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+    };
+    check(&disk);
+    for i in (0..600).step_by(2) {
+        m.remove(&format!("/another_name_{i}")).unwrap();
+        m.commit().unwrap();
+    }
+    m.read_back(disk.clone());
+    check(&disk);
+    for i in (1..600).step_by(2) {
+        m.remove(&format!("/another_name_{i}")).unwrap();
+        m.commit().unwrap();
+    }
+    m.read_back(disk);
 }
 
 /// Every kind of block the names code reads, damaged a few bytes at a time

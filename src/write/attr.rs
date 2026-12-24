@@ -6,17 +6,21 @@
 //! Extended attributes, parent pointers among them, and long symbolic links.
 //!
 //! The attribute fork is written whole from the list of attributes: in the
-//! inode (short form) when they fit, else in one leaf block, with large values
-//! in remote blocks. A list too large for one leaf block needs the node form,
-//! which is not written (it takes about 140 hard links, or hundreds of
-//! attributes, to get there): changing such a list is refused, removing the
-//! file is not.
+//! inode (short form) when they fit, else in one leaf block, else in leaves in
+//! hash order under nodes, with the root in the fork's first block (node
+//! form). Large values are in blocks of their own and stay where they are; the
+//! leaves and nodes are written again over the blocks the old ones had. A
+//! change whose log records do not fit the log is refused before anything is
+//! written.
 
-use atlas_fs_core::error::{Error, Result};
+use std::collections::HashSet;
+
+use atlas_fs_core::error::Result;
 
 use super::bmap::{Mapping, Which};
 use super::buf::Kind;
 use super::da::INFO;
+use super::dirindex::put_pairs;
 use super::hash::{name_hash, parent_hash};
 use super::inode::{Fork, Inode};
 use super::space::Space;
@@ -29,6 +33,11 @@ const NODE: u32 = 0x3EBE;
 const REMOTE: u32 = 0x5841_524D; // "XARM"
 const LINK: u32 = 0x5853_4C4D; // "XSLM"
 const LEAF_HDR: usize = 80;
+const NODE_HDR: usize = 64;
+/// The deepest attribute tree XFS takes.
+const MAX_LEVEL: u16 = 5;
+/// The most bytes of leaves and nodes one list is read or rewritten in.
+const MAX_TREE_BYTES: u64 = 64 << 20;
 /// The header of a remote value or link block.
 const BLOCK_HDR: usize = 56;
 const NO_LSN: u64 = u64::MAX;
@@ -82,41 +91,62 @@ impl Attr {
     }
 }
 
-/// Which values of `list` go into remote blocks so that one leaf block of
-/// `size` bytes holds it: those too large to stay (three quarters of a
-/// block), then the largest others until it fits. `None` when it cannot.
-fn remote_choice(list: &[Attr], size: usize) -> Option<Vec<usize>> {
-    let local_max = (size / 2).saturating_add(size / 4);
-    let mut used = LEAF_HDR;
-    let mut away = Vec::new();
-    // What moving a local value out would save, and which it is.
-    let mut could = Vec::new();
-    for (i, a) in list.iter().enumerate() {
-        let name = a.name.len();
-        let entry = match &a.value {
-            Value::Bytes(v) => {
-                let local = local_size(name, v.len());
-                if local >= local_max {
-                    away.push(i);
-                    remote_size(name)
-                } else {
-                    if a.flags & PARENT == 0 && local > remote_size(name) {
-                        could.push((local.saturating_sub(remote_size(name)), i));
-                    }
-                    local
-                }
-            }
-            Value::Remote { .. } => remote_size(name),
-        };
-        used = used.saturating_add(entry).saturating_add(8);
+/// Whether a value is kept in blocks of its own in any form: with its name it
+/// would take three quarters of a block of `size` bytes or more.
+fn too_large(name: usize, value: usize, size: usize) -> bool {
+    local_size(name, value) >= (size / 2).saturating_add(size / 4)
+}
+
+/// The room one entry takes in a leaf, its slot included.
+fn entry_room(a: &Attr) -> usize {
+    match &a.value {
+        Value::Bytes(v) => local_size(a.name.len(), v.len()),
+        Value::Remote { .. } => remote_size(a.name.len()),
     }
-    could.sort_unstable();
-    while used > size {
-        let (saved, i) = could.pop()?;
-        used = used.saturating_sub(saved);
-        away.push(i);
+    .saturating_add(8)
+}
+
+/// `list`, in hash order, cut into the leaves of `size` bytes that hold it.
+fn cut_leaves(list: &[(u32, Attr)], size: usize) -> Vec<&[(u32, Attr)]> {
+    let mut out = Vec::new();
+    let (mut rest, mut used, mut taken) = (list, LEAF_HDR, 0usize);
+    for (_, a) in list {
+        let room = entry_room(a);
+        if taken > 0 && used.saturating_add(room) > size {
+            let (leaf, after) = rest.split_at(taken.min(rest.len()));
+            out.push(leaf);
+            (rest, used, taken) = (after, LEAF_HDR, 0);
+        }
+        used = used.saturating_add(room);
+        taken = taken.saturating_add(1);
     }
-    Some(away)
+    out.push(rest);
+    out
+}
+
+/// A node `level` blocks above the leaves: each child's highest hash and file
+/// block.
+fn encode_node(
+    size: usize,
+    level: u16,
+    (back, forw): (u32, u32),
+    children: &[(u32, u32)],
+) -> Result<Vec<u8>> {
+    let mut b = vec![0u8; size];
+    put32(&mut b, 0, forw)?;
+    put32(&mut b, 4, back)?;
+    INFO.set_magic(&mut b, NODE)?;
+    let count = u16::try_from(children.len()).map_err(|_| other("too many attributes"))?;
+    put16(&mut b, 56, count)?;
+    put16(&mut b, 58, level)?;
+    put_pairs(&mut b, NODE_HDR, children)?;
+    Ok(b)
+}
+
+/// The blocks before and after position `i` of one level.
+fn siblings(blocks: &[u32], i: usize) -> (u32, u32) {
+    let at = |i: Option<usize>| i.and_then(|i| blocks.get(i)).copied().unwrap_or(0);
+    (at(i.checked_sub(1)), at(i.checked_add(1)))
 }
 
 /// The value of a parent pointer: the parent's inode number and generation.
@@ -230,23 +260,54 @@ impl Space {
         Ok(out)
     }
 
-    /// The attributes of `inode`; the node form is refused.
+    /// The attributes of `inode`, in any form.
     pub fn attr_list(&mut self, inode: &Inode) -> Result<Vec<Attr>> {
         match &inode.attr {
             None => Ok(Vec::new()),
             Some(Fork::Local(b)) => parse_short(b),
             Some(Fork::Map(m)) if m.extents.is_empty() => Ok(Vec::new()),
-            Some(Fork::Map(m)) => {
-                let b = self.meta_block(inode.ino, m, 0, 1, INFO)?;
-                match INFO.magic(&b)? {
-                    LEAF => self.parse_leaf(&b),
-                    NODE => Err(Error::unsupported(
-                        "a file with this many attributes or hard links: change it on Linux",
-                    )),
-                    found => Err(invalid("attribute block magic", u64::from(found))),
-                }
-            }
+            Some(Fork::Map(m)) => self.tree_list(inode.ino, m),
             Some(Fork::Dev(_)) => Err(invalid("attribute fork format", inode.ino)),
+        }
+    }
+
+    /// Down the left edge from the root at block 0 to the first leaf, then
+    /// along the chain of leaves.
+    fn tree_list(&mut self, owner: u64, map: &Mapping) -> Result<Vec<Attr>> {
+        let budget = MAX_TREE_BYTES
+            .checked_div(u64::from(self.geo.block_size))
+            .unwrap_or(0);
+        let mut off = 0u64;
+        let mut b = self.meta_block(owner, map, off, 1, INFO)?;
+        let mut above = MAX_LEVEL.saturating_add(1);
+        while INFO.magic(&b)? == NODE {
+            let level = be16(&b, 58)?;
+            if level == 0 || level >= above || be16(&b, 56)? == 0 {
+                return Err(invalid("attribute node level", u64::from(level)));
+            }
+            above = level;
+            off = u64::from(be32(&b, NODE_HDR.saturating_add(4))?);
+            b = self.meta_block(owner, map, off, 1, INFO)?;
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        loop {
+            if !seen.insert(off) {
+                return Err(other("the attribute blocks form a loop"));
+            }
+            if seen.len() as u64 > budget {
+                return Err(limit("bytes of attribute blocks", MAX_TREE_BYTES));
+            }
+            let magic = INFO.magic(&b)?;
+            if magic != LEAF {
+                return Err(invalid("attribute block magic", u64::from(magic)));
+            }
+            out.append(&mut self.parse_leaf(&b)?);
+            off = u64::from(be32(&b, 0)?);
+            if off == 0 {
+                return Ok(out);
+            }
+            b = self.meta_block(owner, map, off, 1, INFO)?;
         }
     }
 
@@ -439,24 +500,19 @@ impl Space {
             inode.attr = Some(Fork::Local(short));
             return Ok(());
         }
-        // A leaf block. The data fork must leave room for one extent of it.
+        // Blocks. The data fork must leave room for one extent of them.
         if Inode::place(&self.geo, inode.forkoff, data, Some(16)).is_none() {
             self.make_room_in_inode(inode)?;
         }
         let size = self.geo.block_size as usize;
-        let away = remote_choice(&list, size).ok_or_else(|| {
-            Error::unsupported(
-                "this many attributes or hard links on one file are not written: use Linux",
-            )
-        })?;
         if map.block(0).is_none() {
             self.map_new(inode.ino, Which::Attr, &mut map, 0, 1)?;
         }
-        for (i, a) in list.iter_mut().enumerate() {
+        for a in &mut list {
             let Value::Bytes(v) = &a.value else {
                 continue;
             };
-            if !away.contains(&i) {
+            if !too_large(a.name.len(), v.len(), size) {
                 continue;
             }
             let blocks = u32::try_from((v.len() as u64).div_ceil(room).max(1))
@@ -474,14 +530,129 @@ impl Space {
             .map(|a| a.hash().map(|h| (h, a)))
             .collect::<Result<Vec<_>>>()?;
         hashed.sort_by_key(|x| x.0);
-        let b = Self::encode_leaf(size, &hashed)?;
-        self.put_meta_block(inode.ino, &map, 0, 1, INFO, b)?;
+        self.put_tree(inode.ino, &mut map, &hashed)?;
         inode.attr = Some(Fork::Map(map));
         Ok(())
     }
 
-    fn encode_leaf(size: usize, list: &[(u32, Attr)]) -> Result<Vec<u8>> {
+    /// The blocks of the fork that hold leaves and nodes: all that no value of
+    /// `list` is in.
+    fn tree_blocks(&self, map: &Mapping, list: &[(u32, Attr)]) -> Result<Vec<u64>> {
+        let room = self.remote_room() as u64;
+        let mut values: Vec<(u64, u64)> = list
+            .iter()
+            .filter_map(|(_, a)| match a.value {
+                Value::Remote { block, len } => {
+                    let from = u64::from(block);
+                    let blocks = u64::from(len).div_ceil(room).max(1);
+                    Some((from, from.saturating_add(blocks)))
+                }
+                Value::Bytes(_) => None,
+            })
+            .collect();
+        values.sort_unstable();
+        let budget = MAX_TREE_BYTES
+            .checked_div(u64::from(self.geo.block_size))
+            .unwrap_or(0);
+        let mapped: u64 = map.extents.iter().map(|e| u64::from(e.len)).sum();
+        // Values lie in the fork too: 64 KiB each at most.
+        let value_blocks: u64 = values.iter().map(|v| v.1.saturating_sub(v.0)).sum();
+        if mapped > budget.saturating_add(value_blocks) {
+            return Err(limit("bytes of attribute blocks", MAX_TREE_BYTES));
+        }
+        let mut out = Vec::new();
+        let mut next = values.iter().peekable();
+        for e in &map.extents {
+            for i in 0..u64::from(e.len) {
+                let off = e.off.saturating_add(i);
+                while next.peek().is_some_and(|v| v.1 <= off) {
+                    next.next();
+                }
+                if next.peek().is_none_or(|v| off < v.0) {
+                    out.push(off);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the leaves of `list`, which is in hash order, and the nodes over
+    /// them when there are several, over the blocks the old ones had. Blocks
+    /// that are left over are freed.
+    fn put_tree(&mut self, owner: u64, map: &mut Mapping, list: &[(u32, Attr)]) -> Result<()> {
+        let size = self.geo.block_size as usize;
+        let mut spare = self.tree_blocks(map, list)?.into_iter();
+        if spare.next() != Some(0) {
+            return Err(invalid("an attribute value over the root block", owner));
+        }
+        let leaves = cut_leaves(list, size);
+        if let [only] = leaves.as_slice() {
+            let b = Self::encode_leaf(size, only, (0, 0))?;
+            self.keep_meta_block(owner, map, 0, b)?;
+        } else {
+            // The leaves, then each level of nodes until one block holds it.
+            let mut level = 0u16;
+            let mut blocks = self.tree_places(owner, map, &mut spare, leaves.len())?;
+            let mut children = Vec::with_capacity(leaves.len());
+            for (i, leaf) in leaves.iter().enumerate() {
+                let off = blocks.get(i).copied().unwrap_or(0);
+                let b = Self::encode_leaf(size, leaf, siblings(&blocks, i))?;
+                self.keep_meta_block(owner, map, u64::from(off), b)?;
+                children.push((leaf.last().map_or(0, |e| e.0), off));
+            }
+            let fan = (size.saturating_sub(NODE_HDR) / 8).max(2);
+            while children.len() > fan {
+                level = level.saturating_add(1);
+                if level >= MAX_LEVEL {
+                    return Err(limit("levels of attribute blocks", u64::from(MAX_LEVEL)));
+                }
+                blocks = self.tree_places(owner, map, &mut spare, children.len().div_ceil(fan))?;
+                let mut above = Vec::with_capacity(blocks.len());
+                for (i, part) in children.chunks(fan).enumerate() {
+                    let off = blocks.get(i).copied().unwrap_or(0);
+                    let b = encode_node(size, level, siblings(&blocks, i), part)?;
+                    self.keep_meta_block(owner, map, u64::from(off), b)?;
+                    above.push((part.last().map_or(0, |e| e.0), off));
+                }
+                children = above;
+            }
+            let b = encode_node(size, level.saturating_add(1), (0, 0), &children)?;
+            self.keep_meta_block(owner, map, 0, b)?;
+        }
+        for off in spare {
+            self.unmap_blocks(owner, Which::Attr, map, off, 1)?;
+        }
+        Ok(())
+    }
+
+    /// `count` file blocks for one level: old ones first, then new ones.
+    fn tree_places(
+        &mut self,
+        owner: u64,
+        map: &mut Mapping,
+        spare: &mut impl Iterator<Item = u64>,
+        count: usize,
+    ) -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(count);
+        // A new block is mapped as it is found, so the next hole is after it.
+        for _ in 0..count {
+            let off = match spare.next() {
+                Some(off) => off,
+                None => {
+                    let off = map.hole(1, 1);
+                    self.map_new(owner, Which::Attr, map, off, 1)?;
+                    off
+                }
+            };
+            out.push(u32::try_from(off).map_err(|_| other("an attribute block out of range"))?);
+        }
+        Ok(out)
+    }
+
+    fn encode_leaf(size: usize, list: &[(u32, Attr)], (back, forw): (u32, u32)) -> Result<Vec<u8>> {
         let mut b = vec![0u8; size];
+        put32(&mut b, 0, forw)?;
+        put32(&mut b, 4, back)?;
         INFO.set_magic(&mut b, LEAF)?;
         let count = u16::try_from(list.len()).map_err(|_| other("too many attributes"))?;
         put16(&mut b, 56, count)?;

@@ -29,7 +29,7 @@ const XFS_WRITE: &[Cell] = &[
     Cell::new(F::Overwrite, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::HardLinks, L::GeneratedImages).proof("release:XFS"),
     Cell::new(F::SymLinks, L::GeneratedImages).proof("release:XFS"),
-    Cell::new(F::Xattrs, L::GeneratedImages).proof("release:XFS").note("a list that does not fit one leaf block (hundreds of attributes, or about 140 hard links on a volume with parent pointers) needs the node form, which is not written: adding to it is refused"),
+    Cell::new(F::Xattrs, L::GeneratedImages).proof("release:XFS").note("every form is written; a list too large for one leaf block (hundreds of attributes, or about 140 hard links on a volume with parent pointers) goes into the node form, checked by xfs_repair -n and Linux 7.2.15"),
     Cell::new(F::Acls, L::GeneratedImages)
         .proof("test:an_access_list_and_the_mode_stay_in_step")
         .note("set, removed and followed by chmod; a new file or folder inherits its folder's default list, as measured against Linux 7.2.15"),
