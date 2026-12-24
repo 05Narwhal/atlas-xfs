@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.2.0-a
 
 - Writing: attribute lists too large for one leaf block are written in the node form (leaves under a root), so a file can have more than about 140 hard links, or hundreds of attributes; before, adding to such a list was refused. Unchanged blocks of the tree are not written again. `xfs_repair -n` is clean and Linux 7.2.15 reads and changes the result.
 - New: a new file or folder takes its folder's default ACL, cut to the mode it is made with, in the same transaction as the create (it took none before). A symbolic link takes none.
