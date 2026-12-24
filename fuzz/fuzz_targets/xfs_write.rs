@@ -164,6 +164,11 @@ fn populate(target: Arc<dyn BlockTarget>) -> Result<()> {
     let default = "system.posix_acl_default";
     fs.write_xattr(dir, default, &mut &list[..], list.len() as u64, &mut go)?;
     fs.create_dir(dir, "under a default list", &times)?;
+    // A list that does not fit one leaf block: leaves under a node.
+    for i in 0..60u32 {
+        let name = format!("user.x{i}");
+        fs.write_xattr(f, &name, &mut &value[..120], 120, &mut go)?;
+    }
     fs.link(f, root, "again")?;
     let symlink = LinkKind::Symlink { directory: false };
     fs.create_link(root, "link", &"t/".repeat(400), symlink, &times)?;
