@@ -160,6 +160,10 @@ fn populate(target: Arc<dyn BlockTarget>) -> Result<()> {
     fs.write_xattr(f, "user.small", &mut &value[..10], 10, &mut go)?;
     let list = acl(6);
     fs.write_xattr(f, ACL, &mut &list[..], list.len() as u64, &mut go)?;
+    // What is made in the folder from here on takes a default list.
+    let default = "system.posix_acl_default";
+    fs.write_xattr(dir, default, &mut &list[..], list.len() as u64, &mut go)?;
+    fs.create_dir(dir, "under a default list", &times)?;
     fs.link(f, root, "again")?;
     let symlink = LinkKind::Symlink { directory: false };
     fs.create_link(root, "link", &"t/".repeat(400), symlink, &times)?;

@@ -1038,7 +1038,7 @@ fn new_items_inherit_the_default_list() {
         fs.create_file(parent, name, &mut std::io::empty(), 0, &times, &mut go)
             .unwrap()
     };
-    // Made with 0644: the mask and others lose what the mode does not ask.
+    // Asked with 0666: the mask and others lose what the mode does not ask.
     let file = empty(dir, "f");
     assert_eq!(mode_of(&fs, file), 0o640);
     let taken = |mask: u16| {
@@ -1076,6 +1076,19 @@ fn new_items_inherit_the_default_list() {
     let plain = empty(dir, "g");
     assert_eq!(mode_of(&fs, plain), 0o604);
     assert_eq!(read(plain, ACCESS), None);
+    // With no mode named the umasked 0644 and 0755 do not count: a list that
+    // lets the group write keeps it.
+    let open_list = posix_acl(&[
+        (0x01, 7, NONE),
+        (0x02, 7, 1000),
+        (0x04, 4, NONE),
+        (0x10, 7, NONE),
+        (0x20, 0, NONE),
+    ]);
+    put(&fs, dir, DEFAULT, &open_list).unwrap();
+    assert_eq!(mode_of(&fs, empty(dir, "h")), 0o660);
+    let folder = fs.create_dir(dir, "h.d", &times).unwrap();
+    assert_eq!(mode_of(&fs, folder), 0o770);
     assert_clean(&fs, "inherited lists");
 }
 

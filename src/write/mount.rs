@@ -296,6 +296,13 @@ fn make(
         S_IFLNK => 0o777,
         _ => UnixMeta::FILE_MODE,
     };
+    // Under a folder with a default ACL what the program asks for counts, not
+    // that less its umask: with no mode named, what `touch` and `mkdir` ask.
+    let asked = match &unix {
+        Some(m) => m.mode,
+        None if kind == S_IFDIR => 0o777,
+        None => 0o666,
+    };
     let meta = unix.unwrap_or(UnixMeta {
         mode: default,
         uid: dir.uid,
@@ -323,7 +330,8 @@ fn make(
         item.atime = time_of(t);
     }
     if kind != S_IFLNK {
-        inherit_acl(space, &dir, &mut item)?;
+        let asked = u16::try_from(asked & 0o777).unwrap_or(0);
+        inherit_acl(space, &dir, &mut item, asked)?;
     }
     Ok(item)
 }
@@ -331,7 +339,7 @@ fn make(
 /// Gives the new `item` what its folder `dir` passes on through its default
 /// ACL: the access list cut to the mode asked for, and to a folder the default
 /// list itself. A symbolic link gets neither.
-fn inherit_acl(space: &mut Space, dir: &Inode, item: &mut Inode) -> Result<()> {
+fn inherit_acl(space: &mut Space, dir: &Inode, item: &mut Inode, asked: u16) -> Result<()> {
     let Some(found) = space
         .attr_list(dir)?
         .into_iter()
@@ -340,7 +348,7 @@ fn inherit_acl(space: &mut Space, dir: &Inode, item: &mut Inode) -> Result<()> {
         return Ok(());
     };
     let default = space.attr_value(dir, &found)?;
-    let access = acl::inherit(&default, item.mode & 0o777)?;
+    let access = acl::inherit(&default, asked)?;
     item.mode = (item.mode & !0o777) | access.bits;
     if !access.minimal {
         space.attr_set(item, ROOT, acl::ACCESS, &access.value)?;
