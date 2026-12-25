@@ -9,20 +9,20 @@
 //!
 //! A node id is the inode number. Metadata read from the disk is checked
 //! before use: every length, offset and count, the checksum of version 5
-//! blocks and inodes, and the owner and number each one records. A log this
-//! crate wrote and never closed is taken in, in memory; a log the kernel wrote
-//! is reported and not replayed, so a volume that was not unmounted cleanly
-//! may show the state before its last changes. Extended attributes are read in
-//! every form, POSIX ACLs in the form Linux shows them.
+//! blocks and inodes, and the owner and number each one records. A log that
+//! was never closed, this crate's own or (on version 5) the one Linux wrote,
+//! is taken in, in memory; one that cannot be is reported, and the volume may
+//! then show the state before its last changes. Extended attributes are read
+//! in every form, POSIX ACLs in the form Linux shows them.
 //!
 //! A volume with a realtime section keeps the data of its realtime files on a
 //! second device: open both with [`mount_with_realtime`]. [`mount`] alone
 //! reads every other file and refuses a realtime file by name.
 //!
 //! Not supported: writing a volume with a realtime section, the free-space
-//! map (so no shading on the disk strip), the metadata directory feature of
-//! the newest kernels, and names that the hash index would find faster
-//! (lookups scan the directory).
+//! map, and the metadata directory feature of the newest kernels. Lookups
+//! scan the folder and do not use its hash index. The guide below covers each
+//! topic.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -45,7 +45,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

@@ -77,6 +77,8 @@ Reading: `mount` looks at the log and reports it in `VolumeInfo::journal`. A log
 
 Writing is refused, with the reason, for: version 4 volumes, quotas, a realtime section, an external log, features the writer does not know, volumes without file types or with case-insensitive names, and a log that holds changes only Linux can replay (mount it on Linux once). A folder block stored in pieces and a change too large for the log are refused for that operation. Attribute lists are written in every form, so a file may have thousands of hard links or attributes. Holes and compression in new files are not written. File data is written once, to free blocks; blocks shared by reflink are never written in place.
 
+The writer does not check the immutable and append-only inode flags: it changes such items like any other, where Linux would refuse.
+
 The writer keeps back about 1/32 of every allocation group for the volume's own trees.
 
 ## Safety and robustness
@@ -113,7 +115,7 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 <!-- atlas-family -->
 ## The atlas family
 
-`atlas-xfs` is one of the `atlas-*` crates: read-only, safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
+`atlas-xfs` is one of the `atlas-*` crates: safe-Rust crates for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
 
 | Crate | What it reads |
 |---|---|

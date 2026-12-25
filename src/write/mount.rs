@@ -51,7 +51,7 @@ const MAX_XATTR: u64 = 65_536;
 const S_ISUID: u16 = 0o4000;
 const S_ISGID: u16 = 0o2000;
 
-/// How the volume is mounted for writing. Nothing to choose yet.
+/// How the volume is mounted for writing.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct WriteOptions {
