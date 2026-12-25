@@ -165,7 +165,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Times, mode, owner | - | generated images (`release:XFS`) |
 | Check | - | generated images (`release:XFS`) |
 | Crash safety | - | generated images (`release:XFS`): 144 kernel-replayed cut images |
-| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | generated images (`test:stale_counts_are_saved_and_put_right_at_the_first_change`): stale free block and inode counts in the superblock, with a repair journal that keeps the old sector first; xfs_repair judged |
 
 Limits and unsupported features:
